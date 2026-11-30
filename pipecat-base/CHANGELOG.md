@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-11-30
+
+### Changed
+
+- Rebuilt on the upstream images' latest builds: Debian base-files 13.8+deb13u7
+  to 13.8+deb13u8, Debian glibc 2.41-12+deb13u4 to 2.41-12+deb13u5, Debian
+  openssl 3.5.7-1~deb13u3 to 3.5.9-1~deb13u1, Debian zlib
+  1:1.3.dfsg+really1.3.1-1 to 1:1.3.dfsg+really1.3.1-1+deb13u1, uv 0.13.9 to
+  0.13.10.
+
 ## [0.4.4] - 2026-11-25
 
 ### Added
