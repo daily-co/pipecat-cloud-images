@@ -32,7 +32,6 @@ import logging
 import os
 import platform
 import stat
-import sys
 from contextlib import asynccontextmanager
 from os import environ
 from typing import Annotated, Callable, Dict, List, NoReturn, Optional, Union
@@ -165,12 +164,9 @@ log_level = environ.get("PIPECAT_LOG_LEVEL", "DEBUG").upper()
 logger.remove()
 # Console goes to the saved real stderr when capture is active, so framework
 # records reach the lane once as structured app records, without raw copies.
-logger.add(
-    pcc_structured_logs.console_stream() or sys.stderr,
-    format=session_logger_format,
-    level=log_level,
-    filter=pcc_structured_logs.console_filter,
-)
+# PCC_LOG_CONSOLE_JSON=true writes each record as a JSON line instead of this
+# format.
+pcc_structured_logs.add_console_sink(logger, log_level, session_logger_format)
 # Structured JSONL file sink for the log-collection lane (no-op when disabled).
 pcc_structured_logs.add_file_sink(logger, log_level)
 logger.configure(extra={"session_id": "NONE"})
