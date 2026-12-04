@@ -112,6 +112,14 @@ before `bot()` returns: `await` it in your event handler, or keep the task and
 await it at the end of `bot()`. Work handed to a background task or thread that
 `bot()` doesn't wait for can be cut off when the pod stops.
 
+A session can carry a configuration for the agent, which the platform delivers
+to the bot when the session starts. The bot reads it as
+`runner_args.agent_config`: text, as the platform sent it, for the bot
+to parse. The attribute is always present, `None` when the session carries
+none, whatever pipecat-ai the image is built against. If the configuration
+cannot be delivered, the session is refused before `bot()` runs, so the bot
+never starts without the configuration its caller sent.
+
 A deployment the platform allows to publish content publishes its transcripts,
 error messages, and the arguments, result or error of each function call. Two
 variables you can set change what it publishes:

@@ -82,15 +82,15 @@ class TestSplitStartEnvelope:
 
     def test_an_unmarked_body_is_the_session_body(self):
         body = {"user": "alice"}
-        assert app._split_start_envelope(body, None) == (body, None)
+        assert app._split_start_envelope(body, None) == (body, None, None)
 
     def test_an_unmarked_body_shaped_like_an_envelope_is_left_alone(self):
         lookalike = {"body": {"real": "payload"}, "flow_config": "nope"}
-        assert app._split_start_envelope(lookalike, None) == (lookalike, None)
+        assert app._split_start_envelope(lookalike, None) == (lookalike, None, None)
 
     def test_a_marked_body_splits(self):
         envelope = {"body": {"user": "alice"}, "flow_config": FLOW}
-        assert app._split_start_envelope(envelope, "1") == ({"user": "alice"}, FLOW)
+        assert app._split_start_envelope(envelope, "1") == ({"user": "alice"}, FLOW, None)
 
     @pytest.mark.parametrize(
         "body",

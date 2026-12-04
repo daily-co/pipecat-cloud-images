@@ -157,7 +157,7 @@ class TestAFlowThatCannotBeReadRefusesTheSession:
 class TestReadFlowConfigFile:
     def test_the_error_names_the_file_not_the_flow(self, volume):
         (volume / NAME).write_bytes(b"\xff secret-prompt")
-        with pytest.raises(app._FlowConfigFileError) as exc:
+        with pytest.raises(app._SessionFileError) as exc:
             app._read_flow_config_file(NAME)
         assert NAME in str(exc.value)
         assert "secret-prompt" not in str(exc.value)
