@@ -162,6 +162,47 @@ resumes once writing succeeds. Records dropped during the pause are not
 queued for replay. Failures and recovery are reported on the container's
 real stderr; console output continues to pass through during the pause.
 
+### JSON Console Logs
+
+Set `PCC_LOG_CONSOLE_JSON=true` to have the framework logger write each
+record to the console as one JSON object per line, in place of its text line.
+This is for log collectors that parse JSON log lines into fields. It is off
+by default. `true` in any case, with or without surrounding spaces, turns it
+on; any other value leaves it off. Set it in the deployment's environment: the
+image reads it before `bot.py` runs, so a `.env` file that `bot.py` loads
+can't set it. The line goes to stderr, where the text line goes:
+
+```json
+{"pcc": {"time": "2026-12-04T15:04:05.123456Z", "stream": "app", "level": "INFO", "session_id": "<session id>", "line": "<message>"}}
+```
+
+- `time` is when the record was logged, RFC 3339 in UTC.
+- `stream` is always `app`.
+- `level` is the Loguru level name, cut to 256 characters. `PIPECAT_LOG_LEVEL`
+  filters these records as it does the text lines.
+- `session_id` is the session the record was logged in, as a string. It is
+  omitted outside a session, and when it is longer than 256 characters.
+- `line` is the message, followed by the exception when there is one, as a
+  standard traceback without the values of variables.
+
+Each line is at most 16,000 bytes, below the size at which container runtimes
+split a log line. A longer one keeps the start and the end of `line`, about
+8,000 bytes each, with ` ...[truncated]... ` in place of the middle. The end
+holds an exception's type and message, unless the exception's own text is
+longer than that. When stderr's encoding isn't UTF-8, every character past
+ASCII is written as a JSON escape. Only `pcc` sits at the top level, so a
+collector that merges the line's keys into its own record keeps its own
+timestamp field.
+
+The rest of the console output is unchanged: what the bot prints, logs written
+before `bot.py` finishes importing, and output from Loguru handlers the bot
+adds itself. A record logged while something else has left an unfinished line
+on stderr, such as a progress bar redrawn with `\r`, joins the end of that
+line. A collector can't parse that line as JSON, so the record is missing
+from structured queries. With structured log collection on, `bot.jsonl` is
+unchanged too, and the JSON line bypasses the capture, so the file never holds
+a second copy.
+
 ## Releasing New Versions
 
 **The `version` in `pipecat-base/pyproject.toml` is what releases the image.**
