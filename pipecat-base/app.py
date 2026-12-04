@@ -264,9 +264,24 @@ _warned_no_budget = False
 # thing for a caller to send, and inferring would take their own data apart.
 _START_ENVELOPE_VERSION = "1"
 
+# A session may instead carry a configuration for the agent, which Pipecat
+# Cloud delivers the same ways as a flow: on /bot in an envelope of its own,
+# {"body": ..., "managed_agent_config": ...}, under this marker, and on the
+# websocket transport in a session file. The text is the bot's to read; this
+# app only hands it on. A session carries a flow or a configuration, not both.
+_MANAGED_AGENT_CONFIG_ENVELOPE_VERSION = "managed-agent-config-1"
+
+# The session argument each envelope version carries.
+_START_ENVELOPE_SLOTS = {
+    _START_ENVELOPE_VERSION: "flow_config",
+    _MANAGED_AGENT_CONFIG_ENVELOPE_VERSION: "managed_agent_config",
+}
+
 # Where the flow waits when the bot is started by a later request than the one
 # that carried it — the SmallWebRTC path, as ``pipecat_session_body`` does.
 _FLOW_CONFIG_KEY = "pipecat_session_flow_config"
+# The agent configuration waits beside it.
+_MANAGED_AGENT_CONFIG_KEY = "pipecat_session_managed_agent_config"
 
 # On the websocket transport the platform reaches this app through a WebSocket
 # handshake, which has no body and holds about 8KB per header line — too small
@@ -276,11 +291,14 @@ _FLOW_CONFIG_KEY = "pipecat_session_flow_config"
 # in ``PCC_SESSION_FILES_DIR``; this app never lists that directory, so it
 # reads exactly the session's own file and nothing a previous session left.
 _FLOW_CONFIG_FILE_HEADER = "X-Pcc-Flow-Config-File"
+# A session's agent configuration arrives the same way, in a file of its own
+# that this header names.
+_MANAGED_AGENT_CONFIG_FILE_HEADER = "X-Pcc-Managed-Agent-Config-File"
 _SESSION_FILES_DIR_ENV = "PCC_SESSION_FILES_DIR"
 
 
-class _FlowConfigFileError(Exception):
-    """The handshake names a flow file this app cannot read."""
+class _SessionFileError(Exception):
+    """The handshake names a session file this app cannot read."""
 
 
 def _decode_utf8(data: bytes) -> Optional[str]:
@@ -290,32 +308,43 @@ def _decode_utf8(data: bytes) -> Optional[str]:
         return None
 
 
+def _read_session_file(name: str) -> str:
+    """Read the session file a handshake header names, as text.
+
+    Raises:
+        _SessionFileError: The name is not a bare filename, the directory is
+            not configured, or the file is missing, unreadable or empty. The
+            caller refuses the session then, rather than run the bot without
+            the text its caller believes was accepted. The message names the
+            file, never its contents.
+    """
+    directory = environ.get(_SESSION_FILES_DIR_ENV)
+    if not directory:
+        raise _SessionFileError(f"{_SESSION_FILES_DIR_ENV} is not set")
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+        raise _SessionFileError(f"{name!r} is not a bare filename")
+    path = os.path.join(directory, name)
+    text = _decode_utf8(_read_regular_file(path))
+    # Raised outside any except block: a UnicodeDecodeError carries the bytes
+    # it failed on, and `from None` would only hide it, not drop it.
+    if text is None:
+        raise _SessionFileError(f"{path} is not UTF-8 text")
+    # Blank as well as empty: a file of whitespace would reach the bot as
+    # text and load as no document at all.
+    if not text.strip():
+        raise _SessionFileError(f"{path} is empty")
+    return text
+
+
 def _read_flow_config_file(name: str) -> str:
     """Read the flow the handshake points at.
 
     Raises:
-        _FlowConfigFileError: The name is not a bare filename, the directory
-            is not configured, or the file is missing, unreadable or empty.
-            The caller refuses the session then: running it would use the
-            flow the image ships with while the caller believes theirs was
-            accepted. The message names the file, never its contents.
+        _SessionFileError: As ``_read_session_file`` says. Running the session
+            anyway would use the flow the image ships with while the caller
+            believes theirs was accepted.
     """
-    directory = environ.get(_SESSION_FILES_DIR_ENV)
-    if not directory:
-        raise _FlowConfigFileError(f"{_SESSION_FILES_DIR_ENV} is not set")
-    if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
-        raise _FlowConfigFileError(f"{name!r} is not a bare filename")
-    path = os.path.join(directory, name)
-    flow_config = _decode_utf8(_read_regular_file(path))
-    # Raised outside any except block: a UnicodeDecodeError carries the bytes
-    # it failed on, and `from None` would only hide it, not drop it.
-    if flow_config is None:
-        raise _FlowConfigFileError(f"{path} is not UTF-8 text")
-    # Blank as well as empty: a file of whitespace would reach the bot as a
-    # flow and load as no document at all.
-    if not flow_config.strip():
-        raise _FlowConfigFileError(f"{path} is empty")
-    return flow_config
+    return _read_session_file(name)
 
 
 def _read_regular_file(path: str) -> bytes:
@@ -329,7 +358,7 @@ def _read_regular_file(path: str) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
-        raise _FlowConfigFileError(f"cannot read {path}: {e.strerror}") from None
+        raise _SessionFileError(f"cannot read {path}: {e.strerror}") from None
     try:
         # The OSError carries a path and an errno, never file contents, so
         # `from None` leaving it on __context__ is harmless here.
@@ -342,9 +371,9 @@ def _read_regular_file(path: str) -> bytes:
                     break
                 chunks.append(chunk)
         except OSError as e:
-            raise _FlowConfigFileError(f"cannot read {path}: {e.strerror}") from None
+            raise _SessionFileError(f"cannot read {path}: {e.strerror}") from None
         if not is_regular:
-            raise _FlowConfigFileError(f"{path} is not a regular file")
+            raise _SessionFileError(f"{path} is not a regular file")
         return b"".join(chunks)
     finally:
         os.close(fd)
@@ -494,6 +523,8 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
                     # for the connection; the bot runs from the later
                     # /api/offer request, which never saw either of them.
                     GLOBALS[_FLOW_CONFIG_KEY] = getattr(args, "flow_config", None)
+                    # And so does the agent configuration, for the same reason.
+                    GLOBALS[_MANAGED_AGENT_CONFIG_KEY] = getattr(args, "managed_agent_config", None)
                     await session_manager.wait_for_webrtc()
                 except TimeoutError as e:
                     logger.error(f"Timeout waiting for WebRTC connection: {e}")
@@ -505,6 +536,7 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
                     # never had a /bot request of its own.
                     GLOBALS["pipecat_session_body"] = None
                     GLOBALS[_FLOW_CONFIG_KEY] = None
+                    GLOBALS[_MANAGED_AGENT_CONFIG_KEY] = None
                     raise
                 return
             if isinstance(args, SmallWebRTCSessionArguments):
@@ -516,6 +548,8 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
                     args.body = GLOBALS.get("pipecat_session_body")
                 if getattr(args, "flow_config", None) is None:
                     _attach_flow_config(args, GLOBALS.get(_FLOW_CONFIG_KEY))
+                if getattr(args, "managed_agent_config", None) is None:
+                    _attach_managed_agent_config(args, GLOBALS.get(_MANAGED_AGENT_CONFIG_KEY))
 
         # Here rather than on arrival, so a session is reported once: the
         # SmallWebRTC request that only waits for the connection has returned
@@ -542,6 +576,7 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
                     session_manager.complete_session()
                     GLOBALS["pipecat_session_body"] = None
                     GLOBALS[_FLOW_CONFIG_KEY] = None
+                    GLOBALS[_MANAGED_AGENT_CONFIG_KEY] = None
                 await _release_session_memory()
 
 
@@ -608,44 +643,59 @@ async def livez():
 
 
 def _split_start_envelope(body: dict, marker: Optional[str]):
-    """Separate the session body from the flow the session named.
+    """Separate the session body from the flow or agent configuration the
+    session carries.
 
-    Returns the body to hand the bot and the flow config, or None when the
-    session named none.
+    Returns the body to hand the bot, the flow config and the managed agent
+    config. Each of the last two is None when the session carries none, and
+    at most one of them is set.
 
     Args:
         body: The parsed request body.
-        marker: The envelope header, absent on a request that names no flow.
+        marker: The envelope header, absent on a request that carries neither.
 
     Raises:
-        HTTPException: The request is marked as an envelope but is not one.
-            Refusing beats running the bot on a body its caller never sent, or
-            on the flow the image ships with while the caller believes theirs
-            was accepted.
+        HTTPException: The request is marked as an envelope but is not one, or
+            is one that carries both. Refusing beats running the bot on a body
+            its caller never sent, on the flow the image ships with while the
+            caller believes theirs was accepted, or without the configuration
+            its caller sent.
     """
     if marker is None:
-        return body, None
-    if marker != _START_ENVELOPE_VERSION:
+        return body, None, None
+    field = _START_ENVELOPE_SLOTS.get(marker)
+    if field is None:
         raise HTTPException(
             status_code=400,
             detail=f"unsupported start envelope version {marker!r}",
         )
-    if not isinstance(body, dict) or "body" not in body or "flow_config" not in body:
+    if not isinstance(body, dict) or "body" not in body or field not in body:
         raise HTTPException(
             status_code=400,
-            detail="start envelope needs both 'body' and 'flow_config'",
+            detail=f"start envelope needs both 'body' and '{field}'",
         )
-    flow_config = body["flow_config"]
-    if not isinstance(flow_config, str) or not flow_config.strip():
+    if all(slot in body for slot in _START_ENVELOPE_SLOTS.values()):
+        # Only a builder's error names both, and taking either would run the
+        # session on text its caller did not mean it to.
+        raise HTTPException(
+            status_code=400,
+            detail="start envelope names both 'flow_config' and 'managed_agent_config'; "
+            "a session carries one",
+        )
+    text = body[field]
+    if not isinstance(text, str) or not text.strip():
         # A null or non-text flow would be dropped on the way to the session
         # arguments and the bot would run the flow its image ships with, which
         # is the outcome this refusal exists to prevent. A blank one would
-        # load as no document at all.
+        # load as no document at all. An agent configuration the same: the bot
+        # would run without one.
         raise HTTPException(
             status_code=400,
-            detail="start envelope 'flow_config' must be non-empty text",
+            detail=f"start envelope '{field}' must be non-empty text",
         )
-    return body["body"], flow_config
+    if field == "flow_config":
+        return body["body"], text, None
+    return body["body"], None, text
 
 
 def _attach_flow_config(args: SessionArguments, flow_config: Optional[str]) -> None:
@@ -669,6 +719,21 @@ def _attach_flow_config(args: SessionArguments, flow_config: Optional[str]) -> N
     keyword would fail outright on that older release.
     """
     args.flow_config = flow_config
+
+
+def _attach_managed_agent_config(
+    args: SessionArguments, managed_agent_config: Optional[str]
+) -> None:
+    """Put the session's agent configuration on its arguments, where the bot
+    reads it.
+
+    Always set, and ``None`` when the session carries none, so that reading
+    ``runner_args.managed_agent_config`` never raises ``AttributeError``. No
+    pipecat-ai ``RunnerArguments`` declares the field, so it is attached the
+    way ``_attach_flow_config`` attaches a flow on a release that predates
+    that one: after construction, since a constructor keyword would fail.
+    """
+    args.managed_agent_config = managed_agent_config
 
 
 # The transport-type value of a Media over QUIC session.
@@ -790,7 +855,7 @@ async def handle_bot_request(
     # sees these headers. Same reason pipecat_session_body is stashed below.
     GLOBALS[_BUDGET_KEY] = _parse_budget(x_pcc_max_session_seconds)
 
-    body, flow_config = _split_start_envelope(body, x_pcc_start_envelope)
+    body, flow_config, managed_agent_config = _split_start_envelope(body, x_pcc_start_envelope)
 
     if x_daily_transport_type == _MOQ_TRANSPORT:
         args = _moq_session_arguments(x_daily_session_id, x_moq_relay_url, x_moq_namespace, body)
@@ -809,10 +874,28 @@ async def handle_bot_request(
             body=body,
         )
     _attach_flow_config(args, flow_config)
+    _attach_managed_agent_config(args, managed_agent_config)
 
     await run_bot(args, x_daily_transport_type)
 
     return {}
+
+
+async def _refuse_websocket_session(ws: WebSocket, session_id: Optional[str], reason: str) -> None:
+    """Refuse a websocket session's handshake before accepting it.
+
+    The server logs nothing for a rejected handshake, so the refusal is
+    logged here, attributed to its session.
+    """
+    # contextualize only: session_scope sets a process-wide slot and clears it
+    # on exit, which would cut short the attribution of a session already
+    # running on this pod.
+    with logger.contextualize(session_id=session_id):
+        logger.error(f"Refusing websocket session {session_id}: {reason}")
+    # uvicorn answers a close before accept with HTTP 403 and drops the code,
+    # so a 403 is what this refusal looks like on the wire. The code is here
+    # for a server that does pass one on.
+    await ws.close(code=1011)
 
 
 @app.websocket("/ws")
@@ -820,28 +903,42 @@ async def handle_websocket(
     ws: WebSocket,
     x_daily_session_id: Annotated[str | None, Header()] = None,
     x_pcc_flow_config_file: Annotated[str | None, Header()] = None,
+    x_pcc_managed_agent_config_file: Annotated[str | None, Header()] = None,
     body: str = Query(None),
 ):
-    # Read before accepting, so a flow that cannot be read refuses the
-    # handshake and bot() never runs. The server logs nothing for a rejected
-    # handshake, so the refusal is logged here, attributed to its session.
+    # Read before accepting, so a flow or agent configuration that cannot be
+    # read refuses the handshake and bot() never runs.
     flow_config = None
+    managed_agent_config = None
+    if x_pcc_flow_config_file is not None and x_pcc_managed_agent_config_file is not None:
+        # Only a builder's error names both, and taking either would run the
+        # session on text its caller did not mean it to.
+        await _refuse_websocket_session(
+            ws,
+            x_daily_session_id,
+            f"it names both {_FLOW_CONFIG_FILE_HEADER} and "
+            f"{_MANAGED_AGENT_CONFIG_FILE_HEADER}; a session carries one",
+        )
+        return
     if x_pcc_flow_config_file is not None:
         try:
             flow_config = _read_flow_config_file(x_pcc_flow_config_file)
-        except _FlowConfigFileError as e:
-            # contextualize only: session_scope sets a process-wide slot and
-            # clears it on exit, which would cut short the attribution of a
-            # session already running on this pod.
-            with logger.contextualize(session_id=x_daily_session_id):
-                logger.error(
-                    f"Refusing websocket session {x_daily_session_id}: "
-                    f"{_FLOW_CONFIG_FILE_HEADER} names a file this app cannot use: {e}"
-                )
-            # uvicorn answers a close before accept with HTTP 403 and drops the
-            # code, so a 403 is what this refusal looks like on the wire. The
-            # code is here for a server that does pass one on.
-            await ws.close(code=1011)
+        except _SessionFileError as e:
+            await _refuse_websocket_session(
+                ws,
+                x_daily_session_id,
+                f"{_FLOW_CONFIG_FILE_HEADER} names a file this app cannot use: {e}",
+            )
+            return
+    if x_pcc_managed_agent_config_file is not None:
+        try:
+            managed_agent_config = _read_session_file(x_pcc_managed_agent_config_file)
+        except _SessionFileError as e:
+            await _refuse_websocket_session(
+                ws,
+                x_daily_session_id,
+                f"{_MANAGED_AGENT_CONFIG_FILE_HEADER} names a file this app cannot use: {e}",
+            )
             return
 
     await ws.accept()
@@ -863,6 +960,7 @@ async def handle_websocket(
         body=decoded_body,
     )
     _attach_flow_config(args, flow_config)
+    _attach_managed_agent_config(args, managed_agent_config)
 
     await run_bot(args)
 

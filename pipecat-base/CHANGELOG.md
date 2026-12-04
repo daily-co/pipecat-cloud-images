@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A session can now carry a configuration for the agent, which Pipecat Cloud
+  delivers to the bot when the session starts, as
+  `runner_args.managed_agent_config`. It is text, as the platform sent it, for
+  the bot to parse. The attribute is always present, `None` when the session
+  carries none, so reading it works whatever pipecat-ai the image is built
+  against.
+
+  It reaches the bot the way a session's Pipecat Flows config does: in the
+  `/bot` request on the HTTP transports, and on the websocket transport
+  through a file on a volume the platform mounts in the agent's container. If
+  that file cannot be read, the connection is refused and the session does not
+  start. A session carries a configuration or a flow, not both, and a start
+  that names both is refused. A session that carries no configuration is
+  unchanged, and so are flows.
+
+  Pipecat Cloud only sends a configuration to an agent on this version or
+  newer.
+
 ## [0.4.5] - 2026-11-30
 
 ### Changed

@@ -226,6 +226,7 @@ async def test_a_cancellation_during_the_end_still_frees_the_session(monkeypatch
     monkeypatch.setitem(app.GLOBALS, "session_manager", manager)
     monkeypatch.setitem(app.GLOBALS, "pipecat_session_body", {"stale": True})
     monkeypatch.setitem(app.GLOBALS, app._FLOW_CONFIG_KEY, {"stale": True})
+    monkeypatch.setitem(app.GLOBALS, app._MANAGED_AGENT_CONFIG_KEY, {"stale": True})
 
     session = asyncio.create_task(app.run_bot(_args()))
     try:
@@ -241,3 +242,4 @@ async def test_a_cancellation_during_the_end_still_frees_the_session(monkeypatch
     assert manager.completed
     assert app.GLOBALS["pipecat_session_body"] is None
     assert app.GLOBALS[app._FLOW_CONFIG_KEY] is None
+    assert app.GLOBALS[app._MANAGED_AGENT_CONFIG_KEY] is None
