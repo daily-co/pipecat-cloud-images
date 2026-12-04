@@ -141,6 +141,9 @@ async def test_each_session_reports_its_own(posted):
 class _WaitingSessionManager:
     """The SmallWebRTC session manager, with the offer already arrived."""
 
+    def is_waiting(self):
+        return False
+
     async def wait_for_webrtc(self):
         return None
 
@@ -152,8 +155,7 @@ class _WaitingSessionManager:
 async def test_the_request_that_waits_for_webrtc_reports_nothing(monkeypatch, posted):
     """Its session reports from the offer's call, which runs the bot."""
     monkeypatch.setitem(app.GLOBALS, "session_manager", _WaitingSessionManager())
-    monkeypatch.setitem(app.GLOBALS, "pipecat_session_body", None)
-    monkeypatch.setitem(app.GLOBALS, app._FLOW_CONFIG_KEY, None)
+    monkeypatch.setitem(app.GLOBALS, app._WEBRTC_STASH_KEY, None)
     ran = []
 
     async def fake_bot(args):
