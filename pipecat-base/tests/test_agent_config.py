@@ -68,12 +68,7 @@ FLOW_HEADER = "X-Pcc-Flow-Config-File"
 def _clean_globals():
     # Everything the SmallWebRTC path stashes, so a test that leaves one
     # behind cannot seed the next one.
-    keys = (
-        app._BUDGET_KEY,
-        app._FLOW_CONFIG_KEY,
-        app._AGENT_CONFIG_KEY,
-        "pipecat_session_body",
-    )
+    keys = (app._BUDGET_KEY, app._WEBRTC_STASH_KEY)
     for key in keys:
         app.GLOBALS.pop(key, None)
     yield
@@ -298,6 +293,18 @@ class TestSplitStartEnvelope:
         with pytest.raises(HTTPException) as excinfo:
             app._split_start_envelope(envelope, marker)
         assert excinfo.value.status_code == 400
+        assert excinfo.value.detail == (
+            "start envelope names 'flow_config' and 'agent_config'; a session carries one"
+        )
+
+    def test_any_two_slots_are_refused_whichever_the_marker_names(self, monkeypatch):
+        # Counted, not "all of them": a third slot must not let two through.
+        slots = {**app._START_ENVELOPE_SLOTS, "third-1": "third_slot"}
+        monkeypatch.setattr(app, "_START_ENVELOPE_SLOTS", slots)
+        envelope = {"body": {}, "agent_config": CONFIG, "third_slot": "x"}
+        with pytest.raises(HTTPException) as excinfo:
+            app._split_start_envelope(envelope, MARKER)
+        assert excinfo.value.status_code == 400
 
     @pytest.mark.parametrize("marker", ["99", "2", "agent-config-2", ""])
     def test_an_unknown_envelope_version_is_still_refused(self, marker):
@@ -389,8 +396,14 @@ class TestAttachAgentConfig:
     def test_every_session_arguments_type_takes_it(self):
         # The installed pipecat-ai's own classes, whichever release it is: the
         # attribute is assigned after construction on every type a handler
-        # builds.
+        # builds. A MoQ session is built only where the installed pipecat-ai
+        # and pipecatcloud define its type; elsewhere /bot refuses it first.
         from pipecatcloud.agent import SmallWebRTCSessionArguments
+
+        try:
+            from pipecatcloud.agent import MOQSessionArguments
+        except ImportError:
+            MOQSessionArguments = None
 
         built = [
             app.pcc_pipecat_compat.build(app.PipecatSessionArguments, session_id="s", body={}),
@@ -404,113 +417,240 @@ class TestAttachAgentConfig:
                 SmallWebRTCSessionArguments, session_id="s", webrtc_connection=None, body={}
             ),
         ]
+        if MOQSessionArguments is not None:
+            built.append(
+                app.pcc_pipecat_compat.build(
+                    MOQSessionArguments,
+                    session_id="s",
+                    relay_url="https://relay.example/s?token=abcdefgh",
+                    namespace="n",
+                    participant_id=app.pcc_pipecat_compat.MOQ_BOT_ID,
+                    peer_id=app.pcc_pipecat_compat.MOQ_PEER_ID,
+                    body={},
+                )
+            )
         for args in built:
             app._attach_agent_config(args, CONFIG)
             assert args.agent_config == CONFIG
 
 
-class _WaitingManager:
-    async def wait_for_webrtc(self):
-        return None
+# ------------------------------------------------------------
+# SmallWebRTC: the /bot request waits, and its session's offer runs the bot
+# ------------------------------------------------------------
+CONFIG_A = '{"config": "for session a"}'
+CONFIG_B = '{"config": "for session b"}'
 
-    def cancel_timeout(self):
-        return None
 
-    def complete_session(self):
-        return None
+@pytest.fixture
+def manager(monkeypatch):
+    """pipecatcloud's own session manager, so the waits are the real ones."""
+    from pipecatcloud import SmallWebRTCSessionManager
+
+    real = SmallWebRTCSessionManager(timeout_seconds=30)
+    monkeypatch.setitem(app.GLOBALS, "session_manager", real)
+    return real
+
+
+@pytest.fixture
+def offers(monkeypatch):
+    """The arguments each offer's bot is run with, in order."""
+    from pipecatcloud.agent import SmallWebRTCSessionArguments
+
+    seen = []
+
+    async def fake_run_with_budget(args):
+        seen.append(args)
+
+    # app only binds this name when the SmallWebRTC feature is enabled; the
+    # branch under test is the same either way.
+    monkeypatch.setattr(
+        app, "SmallWebRTCSessionArguments", SmallWebRTCSessionArguments, raising=False
+    )
+    monkeypatch.setattr(app, "_run_bot_with_budget", fake_run_with_budget)
+    return seen
+
+
+def _webrtc_start(session_id, config):
+    """A webrtc /bot request carrying an agent configuration, as a task."""
+    return asyncio.create_task(
+        app.handle_bot_request(
+            body={"body": {"for": session_id}, "agent_config": config},
+            x_daily_session_id=session_id,
+            x_daily_transport_type="webrtc",
+            x_pcc_start_envelope=MARKER,
+        )
+    )
+
+
+def _offer(session_id):
+    """What /api/offer hands run_bot for a connection."""
+    from pipecatcloud.agent import SmallWebRTCSessionArguments
+
+    args = app.pcc_pipecat_compat.build(
+        SmallWebRTCSessionArguments, session_id=session_id, webrtc_connection=None, body=None
+    )
+    return app.run_bot(args)
+
+
+async def _until_waiting(manager):
+    for _ in range(100):
+        if manager.is_waiting():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("the /bot request never started waiting")
+
+
+def _stash():
+    return app.GLOBALS.get(app._WEBRTC_STASH_KEY)
 
 
 class TestSmallWebRTCDetour:
     """The bot runs from a later request that never saw the /bot request."""
 
     @sync
-    async def test_the_config_waits_with_the_session_body(self, monkeypatch):
-        monkeypatch.setitem(app.GLOBALS, "session_manager", _WaitingManager())
-        args = app.pcc_pipecat_compat.build(
-            app.PipecatSessionArguments, session_id="sess-1", body={"u": 1}
-        )
-        app._attach_flow_config(args, None)
-        app._attach_agent_config(args, CONFIG)
+    async def test_the_config_waits_for_its_own_offer_and_is_dropped_after(self, manager, offers):
+        start = _webrtc_start("sess-a", CONFIG_A)
+        await _until_waiting(manager)
+        assert _stash() == app._WebRTCStash("sess-a", {"for": "sess-a"}, None, CONFIG_A)
 
-        await app.run_bot(args, "webrtc")
+        await _offer("sess-a")
+        await asyncio.wait_for(start, 5)
 
-        assert app.GLOBALS["pipecat_session_body"] == {"u": 1}
-        assert app.GLOBALS[app._AGENT_CONFIG_KEY] == CONFIG
-        assert app.GLOBALS[app._FLOW_CONFIG_KEY] is None
+        assert offers[0].agent_config == CONFIG_A
+        assert offers[0].body == {"for": "sess-a"}
+        assert offers[0].flow_config is None
+        # Dropped when the session ends, so the pod's next session starts clean.
+        assert _stash() is None
+        assert not manager.is_waiting()
 
     @sync
-    async def test_the_offer_side_collects_the_config_and_clears_it(self, monkeypatch):
-        from pipecatcloud.agent import SmallWebRTCSessionArguments
+    async def test_a_second_session_cannot_take_the_waiting_ones_place(self, manager, offers, logs):
+        # Session A waits for its connection; a /bot request for B arrives.
+        start_a = _webrtc_start("sess-a", CONFIG_A)
+        await _until_waiting(manager)
+        a_stash = _stash()
 
-        captured = {}
+        with pytest.raises(HTTPException) as refused:
+            await _webrtc_start("sess-b", CONFIG_B)
+        assert refused.value.status_code == 409
+        # Refused without touching A's stash.
+        assert _stash() is a_stash
+        assert manager.is_waiting()
 
-        async def fake_run_with_budget(args):
-            captured["args"] = args
+        await _offer("sess-a")
+        await asyncio.wait_for(start_a, 5)
 
+        assert offers[0].agent_config == CONFIG_A
+        assert offers[0].body == {"for": "sess-a"}
+        assert not any("for session b" in line for line in logs)
+
+    @sync
+    async def test_a_late_offer_from_an_earlier_session_gets_nothing(
+        self, manager, offers, monkeypatch
+    ):
+        # The pod has moved on to session 2 when an offer for session 1 lands.
+        start_2 = _webrtc_start("sess-2", CONFIG_B)
+        await _until_waiting(manager)
+        cancelled = []
+        cancel_timeout = manager.cancel_timeout
         monkeypatch.setattr(
-            app, "SmallWebRTCSessionArguments", SmallWebRTCSessionArguments, raising=False
+            manager, "cancel_timeout", lambda: cancelled.append(True) or cancel_timeout()
         )
-        monkeypatch.setattr(app, "_run_bot_with_budget", fake_run_with_budget)
-        monkeypatch.setitem(app.GLOBALS, "session_manager", _WaitingManager())
-        monkeypatch.setitem(app.GLOBALS, "pipecat_session_body", {"u": 1})
-        monkeypatch.setitem(app.GLOBALS, app._FLOW_CONFIG_KEY, None)
-        monkeypatch.setitem(app.GLOBALS, app._AGENT_CONFIG_KEY, CONFIG)
 
-        args = app.pcc_pipecat_compat.build(
-            SmallWebRTCSessionArguments, session_id="sess-1", webrtc_connection=None, body=None
-        )
-        await app.run_bot(args)
+        await _offer("sess-1")
 
-        assert captured["args"].agent_config == CONFIG
-        assert captured["args"].flow_config is None
-        assert captured["args"].body == {"u": 1}
-        # Cleared when the session ends, so the next session on this pod starts
-        # with none.
-        assert app.GLOBALS[app._AGENT_CONFIG_KEY] is None
-        assert app.GLOBALS["pipecat_session_body"] is None
+        late = offers[0]
+        assert late.agent_config is None
+        assert late.flow_config is None
+        assert late.body is None
+        # Session 2 is untouched: still waiting, its timeout still running,
+        # and its stash still its own, even after session 1's bot ended.
+        assert cancelled == []
+        assert manager.is_waiting()
+        assert _stash().session_id == "sess-2"
+
+        await _offer("sess-2")
+        await asyncio.wait_for(start_2, 5)
+        assert offers[1].agent_config == CONFIG_B
+        assert _stash() is None
 
     @sync
-    async def test_an_offer_with_nothing_stashed_has_none(self, monkeypatch):
+    async def test_the_session_id_is_matched_ignoring_case(self, manager, offers):
+        start = _webrtc_start("9B3F6F0E-2C7A-4D1E-9F61-0D5C1E2A7B44", CONFIG_A)
+        await _until_waiting(manager)
+
+        await _offer("9b3f6f0e-2c7a-4d1e-9f61-0d5c1e2a7b44")
+        await asyncio.wait_for(start, 5)
+
+        assert offers[0].agent_config == CONFIG_A
+
+    @sync
+    async def test_a_run_that_names_no_session_still_hands_over(self, manager, offers):
+        # Outside Pipecat Cloud, neither request need name a session.
+        start = _webrtc_start(None, CONFIG_A)
+        await _until_waiting(manager)
+
+        await _offer(None)
+        await asyncio.wait_for(start, 5)
+
+        assert offers[0].agent_config == CONFIG_A
+
+    @pytest.mark.parametrize(
+        "stashed, offered, matches",
+        [
+            ("sess-a", "sess-a", True),
+            ("SESS-A", "sess-a", True),
+            ("sess-a", "sess-b", False),
+            ("sess-a", None, False),
+            (None, "sess-a", False),
+            (None, None, True),
+        ],
+    )
+    def test_which_offers_a_stash_belongs_to(self, stashed, offered, matches):
+        assert app._WebRTCStash(stashed, None, None, CONFIG).belongs_to(offered) is matches
+
+    @sync
+    async def test_an_offer_with_nothing_stashed_has_none(self, manager, offers):
         # A session that builds its own arguments and never had a /bot
         # request still finds the attribute.
-        from pipecatcloud.agent import SmallWebRTCSessionArguments
-
-        captured = {}
-
-        async def fake_run_with_budget(args):
-            captured["args"] = args
-
-        monkeypatch.setattr(
-            app, "SmallWebRTCSessionArguments", SmallWebRTCSessionArguments, raising=False
-        )
-        monkeypatch.setattr(app, "_run_bot_with_budget", fake_run_with_budget)
-        monkeypatch.setitem(app.GLOBALS, "session_manager", _WaitingManager())
-
-        args = app.pcc_pipecat_compat.build(
-            SmallWebRTCSessionArguments, session_id="sess-1", webrtc_connection=None, body=None
-        )
-        await app.run_bot(args)
-
-        assert captured["args"].agent_config is None
+        await _offer("sess-1")
+        assert offers[0].agent_config is None
 
     @sync
     async def test_a_connection_that_never_arrives_leaves_nothing_behind(self, monkeypatch):
-        class _Manager:
-            async def wait_for_webrtc(self):
-                raise TimeoutError("no offer arrived")
+        from pipecatcloud import SmallWebRTCSessionManager
 
-            def complete_session(self):
-                return None
-
-        monkeypatch.setitem(app.GLOBALS, "session_manager", _Manager())
-        args = app.pcc_pipecat_compat.build(
-            app.PipecatSessionArguments, session_id="sess-1", body={"u": 1}
+        monkeypatch.setitem(
+            app.GLOBALS, "session_manager", SmallWebRTCSessionManager(timeout_seconds=0)
         )
-        app._attach_flow_config(args, None)
-        app._attach_agent_config(args, CONFIG)
-
         with pytest.raises(TimeoutError):
-            await app.run_bot(args, "webrtc")
+            await _webrtc_start("sess-a", CONFIG_A)
+        assert _stash() is None
 
-        assert app.GLOBALS[app._AGENT_CONFIG_KEY] is None
-        assert app.GLOBALS["pipecat_session_body"] is None
+    @sync
+    async def test_a_cancelled_wait_leaves_nothing_behind(self, manager):
+        start = _webrtc_start("sess-a", CONFIG_A)
+        await _until_waiting(manager)
+
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+
+        assert _stash() is None
+        assert not manager.is_waiting()
+
+    @sync
+    async def test_ending_a_session_leaves_another_sessions_wait_alone(self, manager):
+        # What every complete_session() call goes through, the WhatsApp error
+        # exits included.
+        start = _webrtc_start("sess-2", CONFIG_B)
+        await _until_waiting(manager)
+
+        app._end_webrtc_wait(manager, "sess-1")
+        assert manager.is_waiting()
+        assert _stash().session_id == "sess-2"
+
+        app._end_webrtc_wait(manager, "SESS-2")
+        await asyncio.wait_for(start, 5)
+        assert _stash() is None
+        assert not manager.is_waiting()
