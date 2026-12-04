@@ -149,7 +149,7 @@ def logs():
 
 @pytest.fixture(autouse=True)
 def _clean_globals():
-    keys = (app._BUDGET_KEY, app._FLOW_CONFIG_KEY, "pipecat_session_body")
+    keys = (app._BUDGET_KEY, app._WEBRTC_STASH_KEY)
     for key in keys:
         app.GLOBALS.pop(key, None)
     yield
@@ -212,6 +212,19 @@ class TestMoqBotRequest:
         )
         assert captured["args"].body == {"user": "alice"}
         assert captured["args"].flow_config == flow
+        assert captured["args"].managed_agent_config is None
+
+    @sync
+    async def test_a_moq_session_carries_its_agent_configuration(self, monkeypatch, captured):
+        _serves_moq(monkeypatch)
+        config = '{"version": 1, "config": {}}'
+        await _moq_start(
+            body={"body": {"user": "alice"}, "managed_agent_config": config},
+            x_pcc_start_envelope="managed-agent-config-1",
+        )
+        assert captured["args"].body == {"user": "alice"}
+        assert captured["args"].managed_agent_config == config
+        assert captured["args"].flow_config is None
 
     @pytest.mark.parametrize(
         "missing", [{"x_moq_relay_url": None}, {"x_moq_namespace": None}, {"x_moq_relay_url": ""}]

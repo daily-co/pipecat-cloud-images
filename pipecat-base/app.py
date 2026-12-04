@@ -35,7 +35,7 @@ import stat
 import sys
 from contextlib import asynccontextmanager
 from os import environ
-from typing import Annotated, Callable, Dict, List, NoReturn, Optional, Union
+from typing import Annotated, Callable, Dict, List, NamedTuple, NoReturn, Optional, Union
 from urllib.parse import unquote_plus, urlsplit
 
 import aiohttp
@@ -277,12 +277,6 @@ _START_ENVELOPE_SLOTS = {
     _MANAGED_AGENT_CONFIG_ENVELOPE_VERSION: "managed_agent_config",
 }
 
-# Where the flow waits when the bot is started by a later request than the one
-# that carried it — the SmallWebRTC path, as ``pipecat_session_body`` does.
-_FLOW_CONFIG_KEY = "pipecat_session_flow_config"
-# The agent configuration waits beside it.
-_MANAGED_AGENT_CONFIG_KEY = "pipecat_session_managed_agent_config"
-
 # On the websocket transport the platform reaches this app through a WebSocket
 # handshake, which has no body and holds about 8KB per header line — too small
 # for a flow. So the platform writes the session's flow to a file on a volume
@@ -503,6 +497,117 @@ if feature_manager.is_enabled(FeatureKeys.SMALL_WEBRTC_SESSION):
     GLOBALS["session_manager"] = SmallWebRTCSessionManager(timeout_seconds=120)
 
 
+# A SmallWebRTC session is started by two requests. Its /bot request carries
+# the session's body, flow and agent configuration, but only waits for the
+# connection; the bot runs from the later /api/offer request, which never saw
+# any of them. So the /bot request leaves them here for its own session's
+# offer, from when it starts waiting until the wait ends.
+_WEBRTC_STASH_KEY = "pipecat_webrtc_stash"
+
+
+class _WebRTCStash(NamedTuple):
+    """What a waiting SmallWebRTC /bot request leaves for its session's offer."""
+
+    session_id: Optional[str]
+    body: object
+    flow_config: Optional[str]
+    managed_agent_config: Optional[str]
+
+    def belongs_to(self, session_id: Optional[str]) -> bool:
+        """Whether a request for ``session_id`` is this stash's session.
+
+        Ids are compared ignoring case, since the platform checks an id's form
+        without fixing its case. Two absent ids match: that is a run outside
+        Pipecat Cloud that names no session on either request, where the
+        platform names the session on both.
+        """
+        if self.session_id is None or session_id is None:
+            return self.session_id is None and session_id is None
+        return self.session_id.lower() == session_id.lower()
+
+
+async def _wait_for_webrtc(session_manager, args: SessionArguments) -> None:
+    """Leave the session's stash for its offer, and wait for its connection.
+
+    Raises:
+        HTTPException: Another session's /bot request is already waiting. Its
+            stash is left as it is: replacing it would hand this session's
+            body and configuration to that session's bot.
+        TimeoutError: The connection never arrived.
+    """
+    if session_manager.is_waiting():
+        logger.error(
+            f"Refusing WebRTC session {args.session_id}: "
+            "another session is already waiting for its connection"
+        )
+        raise HTTPException(
+            status_code=409, detail="another WebRTC session is waiting for its connection"
+        )
+    logger.info("Will wait for the webrtc_connection to be set!")
+    stash = _WebRTCStash(
+        session_id=args.session_id,
+        body=args.body,
+        flow_config=getattr(args, "flow_config", None),
+        managed_agent_config=getattr(args, "managed_agent_config", None),
+    )
+    GLOBALS[_WEBRTC_STASH_KEY] = stash
+    try:
+        await session_manager.wait_for_webrtc()
+    except TimeoutError as e:
+        logger.error(f"Timeout waiting for WebRTC connection: {e}")
+        raise
+    finally:
+        # However the wait ends (the session over, the connection never
+        # arriving, this request cancelled), nothing will collect the stash
+        # after it, and leaving it would hand this session's body, flow and
+        # configuration to whichever session the pod takes next, including
+        # one that builds its own arguments and had no /bot request. Only this
+        # request's own, in case another has taken its place.
+        if GLOBALS.get(_WEBRTC_STASH_KEY) is stash:
+            GLOBALS[_WEBRTC_STASH_KEY] = None
+
+
+def _collect_webrtc_stash(session_manager, args: SessionArguments) -> None:
+    """Hand an offer what its session's /bot request stashed.
+
+    Only an offer for the stash's own session collects it, and stops the wait's
+    timeout. Any other gets none of it: an offer for a session that has ended,
+    reaching a pod that has moved on to another, would otherwise run that
+    session's configuration for this caller. The attributes are set either way.
+    """
+    stash = GLOBALS.get(_WEBRTC_STASH_KEY)
+    if stash is not None and not stash.belongs_to(args.session_id):
+        logger.warning(
+            f"WebRTC connection for session {args.session_id} arrived while another "
+            "session waits for its own; it gets nothing that session stashed"
+        )
+        stash = None
+    else:
+        logger.info("Received the webrtc_connection from Pipecat Cloud, cancelling the timeout")
+        session_manager.cancel_timeout()
+    if stash is not None and not args.body:
+        args.body = stash.body
+    if getattr(args, "flow_config", None) is None:
+        _attach_flow_config(args, stash.flow_config if stash else None)
+    if getattr(args, "managed_agent_config", None) is None:
+        _attach_managed_agent_config(args, stash.managed_agent_config if stash else None)
+
+
+def _end_webrtc_wait(session_manager, session_id: Optional[str]) -> None:
+    """Release the /bot request waiting for ``session_id``'s connection, and
+    drop what it stashed.
+
+    Every call to ``complete_session()`` goes through here. When another
+    session's /bot request is the one waiting, it is left alone: ending this
+    session must not end that one.
+    """
+    stash = GLOBALS.get(_WEBRTC_STASH_KEY)
+    if stash is not None and not stash.belongs_to(session_id):
+        return
+    session_manager.complete_session()
+    GLOBALS[_WEBRTC_STASH_KEY] = None
+
+
 async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
     metadata = {"session_id": args.session_id, **_RUNTIME_INFO}
     with (
@@ -516,40 +621,10 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
         session_manager = GLOBALS.get("session_manager")
         if session_manager:
             if isinstance(args, PipecatSessionArguments) and transport_type == "webrtc":
-                logger.info("Will wait for the webrtc_connection to be set!")
-                try:
-                    GLOBALS["pipecat_session_body"] = args.body
-                    # The flow waits here with the body. This request only waits
-                    # for the connection; the bot runs from the later
-                    # /api/offer request, which never saw either of them.
-                    GLOBALS[_FLOW_CONFIG_KEY] = getattr(args, "flow_config", None)
-                    # And so does the agent configuration, for the same reason.
-                    GLOBALS[_MANAGED_AGENT_CONFIG_KEY] = getattr(args, "managed_agent_config", None)
-                    await session_manager.wait_for_webrtc()
-                except TimeoutError as e:
-                    logger.error(f"Timeout waiting for WebRTC connection: {e}")
-                    # Nothing will collect what was stashed above. The offer
-                    # never arrived, so the /api/offer call that normally clears
-                    # these never runs, and leaving them set hands this
-                    # session's body and flow to whichever session the pod takes
-                    # next — including one that builds its own arguments and
-                    # never had a /bot request of its own.
-                    GLOBALS["pipecat_session_body"] = None
-                    GLOBALS[_FLOW_CONFIG_KEY] = None
-                    GLOBALS[_MANAGED_AGENT_CONFIG_KEY] = None
-                    raise
+                await _wait_for_webrtc(session_manager, args)
                 return
             if isinstance(args, SmallWebRTCSessionArguments):
-                logger.info(
-                    "Received the webrtc_connection from Pipecat Cloud, cancelling the timeout"
-                )
-                session_manager.cancel_timeout()
-                if not args.body:
-                    args.body = GLOBALS.get("pipecat_session_body")
-                if getattr(args, "flow_config", None) is None:
-                    _attach_flow_config(args, GLOBALS.get(_FLOW_CONFIG_KEY))
-                if getattr(args, "managed_agent_config", None) is None:
-                    _attach_managed_agent_config(args, GLOBALS.get(_MANAGED_AGENT_CONFIG_KEY))
+                _collect_webrtc_stash(session_manager, args)
 
         # Here rather than on arrival, so a session is reported once: the
         # SmallWebRTC request that only waits for the connection has returned
@@ -566,17 +641,14 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
         finally:
             logger.info(f"Stopping bot session with metadata: {json.dumps(metadata)}")
             # Nested so a cancellation landing while the record is sent still
-            # frees the session: skipping it would hand this session's body and
-            # flow to the pod's next one.
+            # frees the session: skipping it would hand this session's body,
+            # flow and configuration to the pod's next one.
             try:
                 await _publish_session_end()
             finally:
                 session_manager = GLOBALS.get("session_manager")
                 if session_manager:
-                    session_manager.complete_session()
-                    GLOBALS["pipecat_session_body"] = None
-                    GLOBALS[_FLOW_CONFIG_KEY] = None
-                    GLOBALS[_MANAGED_AGENT_CONFIG_KEY] = None
+                    _end_webrtc_wait(session_manager, args.session_id)
                 await _release_session_memory()
 
 
@@ -674,12 +746,13 @@ def _split_start_envelope(body: dict, marker: Optional[str]):
             status_code=400,
             detail=f"start envelope needs both 'body' and '{field}'",
         )
-    if all(slot in body for slot in _START_ENVELOPE_SLOTS.values()):
-        # Only a builder's error names both, and taking either would run the
-        # session on text its caller did not mean it to.
+    named = [slot for slot in _START_ENVELOPE_SLOTS.values() if slot in body]
+    if len(named) > 1:
+        # Only a builder's error names more than one, and taking any of them
+        # would run the session on text its caller did not mean it to.
         raise HTTPException(
             status_code=400,
-            detail="start envelope names both 'flow_config' and 'managed_agent_config'; "
+            detail=f"start envelope names {' and '.join(repr(slot) for slot in named)}; "
             "a session carries one",
         )
     text = body[field]
@@ -852,7 +925,7 @@ async def handle_bot_request(
     # Stashed rather than passed down because SmallWebRTC runs the bot from a
     # different request: this one only waits for the WebRTC connection, and the
     # actual bot() call happens in the /api/offer background task, which never
-    # sees these headers. Same reason pipecat_session_body is stashed below.
+    # sees these headers. Same reason the body is stashed (_WebRTCStash).
     GLOBALS[_BUDGET_KEY] = _parse_budget(x_pcc_max_session_seconds)
 
     body, flow_config, managed_agent_config = _split_start_envelope(body, x_pcc_start_envelope)
@@ -891,7 +964,8 @@ async def _refuse_websocket_session(ws: WebSocket, session_id: Optional[str], re
     # on exit, which would cut short the attribution of a session already
     # running on this pod.
     with logger.contextualize(session_id=session_id):
-        logger.error(f"Refusing websocket session {session_id}: {reason}")
+        # Attributed to the handler that refuses, as it was before this helper.
+        logger.opt(depth=1).error(f"Refusing websocket session {session_id}: {reason}")
     # uvicorn answers a close before accept with HTTP 403 and drops the code,
     # so a 403 is what this refusal looks like on the wire. The code is here
     # for a server that does pass one on.
@@ -1213,14 +1287,14 @@ def setup_whatsapp_routes(get_ice_config_func):
             session_manager = GLOBALS.get("session_manager")
             if session_manager:
                 logger.info("Completing session due to invalid webhook request")
-                session_manager.complete_session()
+                _end_webrtc_wait(session_manager, x_daily_session_id)
             raise HTTPException(status_code=400, detail=f"Invalid request: {str(ve)}")
         except Exception as e:
             logger.error(f"Internal error processing webhook: {e}")
             session_manager = GLOBALS.get("session_manager")
             if session_manager:
                 logger.info("Completing session due to internal error processing webhook")
-                session_manager.complete_session()
+                _end_webrtc_wait(session_manager, x_daily_session_id)
             raise HTTPException(status_code=500, detail="Internal server error processing webhook")
 
 

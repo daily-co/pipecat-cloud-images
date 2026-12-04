@@ -116,9 +116,10 @@ A session can carry a configuration for the agent, which the platform delivers
 to the bot when the session starts. The bot reads it as
 `runner_args.managed_agent_config`: text, as the platform sent it, for the bot
 to parse. The attribute is always present, `None` when the session carries
-none, whatever pipecat-ai the image is built against. If the configuration
-cannot be delivered, the session is refused before `bot()` runs, so the bot
-never starts without the configuration its caller sent.
+none, whatever pipecat-ai the image is built against. If the platform names a
+configuration that the image cannot read, the session is refused before
+`bot()` runs. The image cannot tell when a configuration was lost before it
+arrived, so a bot that needs one must refuse a session where it is `None`.
 
 A deployment the platform allows to publish content publishes its transcripts,
 error messages, and the arguments, result or error of each function call. Two
