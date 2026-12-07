@@ -11,7 +11,7 @@ base:
   # from; with a digest present, Docker pulls by the digest alone. Every
   # version in python_versions needs an entry.
   base_images:
-    '3.11': ghcr.io/astral-sh/uv:python3.11-trixie-slim@sha256:e91362c13eaf2fbe46161077a5a0092d14a01f5de3684e78d9f66484988e8fce
-    '3.12': ghcr.io/astral-sh/uv:python3.12-trixie-slim@sha256:a3fdff607889036fef414975e3701d14a2b6734ffec10cbdd5ce60d2b6c8853a
-    '3.13': ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:00e2b362982a5ce19eb3a51453ed76af92ccaaedccc0236fae83b27d994ae0f3
-    '3.14': ghcr.io/astral-sh/uv:python3.14-trixie-slim@sha256:b093dbbd7963c765325ecdf866d42915f5327e135569f9dae9c77cac63559bf2
+    '3.11': ghcr.io/astral-sh/uv:python3.11-trixie-slim@sha256:5c2b00914b14a8040e388dba53795b0d255047cb88feeef2d91d41504af2dc02
+    '3.12': ghcr.io/astral-sh/uv:python3.12-trixie-slim@sha256:0a3b18a4117230da642cf79ce47ce594e8e1f3e281b8f1fdd2222b8bc827c649
+    '3.13': ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:9e39bc6371dd6bbbff46f98f7228ad4aa0ba50a4082055908b4344f205c49e00
+    '3.14': ghcr.io/astral-sh/uv:python3.14-trixie-slim@sha256:5a81133c178ad30d16e45cf046d3ae4f28ca050d2858cdee8dd2a7b4cc83024e

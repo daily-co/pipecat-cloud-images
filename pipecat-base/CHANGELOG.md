@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-07
+
+### Changed
+
+- Rebuilt on the upstream images' latest builds: uv 0.13.10 to 0.13.13.
+
 ## [0.4.5] - 2026-11-30
 
 ### Changed
