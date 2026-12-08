@@ -76,12 +76,29 @@ def lines(stream):
 def test_record_shape(console):
     # 17:04:05 at +02:00 is 15:04:05 UTC.
     moment = datetime(2026, 12, 4, 17, 4, 5, 123456, tzinfo=timezone(timedelta(hours=2)))
+    where = {"name": "bot", "function": "run_bot", "line": 42}
     with console_sink(), logger.contextualize(session_id="sess-1"):
-        logger.patch(lambda record: record.update(time=moment)).info("hello")
+        logger.patch(lambda record: record.update(time=moment, **where)).info("hello")
     assert console.getvalue() == (
         '{"pcc":{"time":"2026-12-04T15:04:05.123456Z","stream":"app",'
-        '"level":"INFO","session_id":"sess-1","line":"hello"}}\n'
+        '"level":"INFO","source":"bot:run_bot:42","session_id":"sess-1","line":"hello"}}\n'
     )
+
+
+def test_source_is_rendered_as_the_text_format_renders_it(console):
+    text = io.StringIO()
+    reference = logger.add(text, format="{name}:{function}:{line}")
+    try:
+        with console_sink():
+            logger.info("here")
+            # A module without a __name__, as exec'd code can be.
+            logger.patch(lambda record: record.update(name=None)).info("nameless")
+    finally:
+        logger.remove(reference)
+    here, nameless = text.getvalue().splitlines()
+    assert here.startswith(f"{__name__}:test_source_is_rendered_as_the_text_format_renders_it:")
+    assert nameless.startswith("None:")
+    assert [r["pcc"]["source"] for r in records(console)] == [here, nameless]
 
 
 def test_time_is_the_record_time_in_utc(console):
@@ -100,7 +117,7 @@ def test_session_id_is_omitted_outside_a_session(console, bound):
     with console_sink():
         logger.bind(**bound).info("outside")
     [record] = records(console)
-    assert list(record["pcc"]) == ["time", "stream", "level", "line"]
+    assert list(record["pcc"]) == ["time", "stream", "level", "source", "line"]
 
 
 def test_session_id_comes_from_the_session_context(console):
@@ -296,28 +313,65 @@ def test_an_oversized_session_id_is_left_out(console):
         logger.bind(session_id="s" * 256).info("kept too")
     [over, at_bound] = written(console)
     assert len(over) <= LIMIT
-    assert json.loads(over)["pcc"] == {
-        "time": json.loads(over)["pcc"]["time"],
-        "stream": "app",
-        "level": "INFO",
-        "line": "kept",
-    }
+    record = json.loads(over)["pcc"]
+    assert list(record) == ["time", "stream", "level", "source", "line"]
+    assert (record["stream"], record["level"], record["line"]) == ("app", "INFO", "kept")
     assert json.loads(at_bound)["pcc"]["session_id"] == "s" * 256
 
 
-def test_an_oversized_level_name_is_cut():
+def fake_message(text, *, level="INFO", name="bot", function="run_bot", session_id=None):
     class Message(str):
         record = {
             "time": datetime.now(timezone.utc),
-            "level": SimpleNamespace(name="L" * 17_000),
-            "extra": {},
+            "level": SimpleNamespace(name=level),
+            "name": name,
+            "function": function,
+            "line": 42,
+            "extra": {"session_id": session_id} if session_id else {},
         }
 
-    out = pcc_structured_logs._console_json_line(Message("x" * 20_000))
+    return Message(text)
+
+
+def test_an_oversized_level_name_is_cut():
+    out = pcc_structured_logs._console_json_line(fake_message("x" * 20_000, level="L" * 17_000))
     assert len(out.encode("utf-8")) <= LIMIT
     record = json.loads(out)["pcc"]
     assert record["level"] == "L" * 256
     assert MARKER in record["line"]
+
+
+def test_a_long_source_is_cut_and_the_line_still_fits(console):
+    where = {"name": "m" * 20_000, "function": "f" * 20_000, "line": 7}
+    with console_sink():
+        logger.patch(lambda record: record.update(**where)).info("short")
+        logger.patch(lambda record: record.update(**where)).info("x" * 20_000)
+    short, long = written(console)
+    assert json.loads(short)["pcc"]["source"] == "m" * 256
+    assert json.loads(short)["pcc"]["line"] == "short"
+    assert LIMIT - 1 <= len(long) <= LIMIT
+    record = json.loads(long)["pcc"]
+    assert record["source"] == "m" * 256
+    head, tail = record["line"].split(MARKER)
+    assert head == "x" * len(head) and tail == "x" * len(tail)
+    assert len(head) > 7000 and len(tail) > 7000
+
+
+def test_the_widest_envelope_still_leaves_the_line_room():
+    # Every bounded field at its 256-character bound, each character the
+    # widest escape there is, on a stream that takes ASCII only.
+    robots = "\U0001f916" * 300
+    message = fake_message(
+        ESCAPED * 3000, level=robots, name=robots, function=robots, session_id=robots[:256]
+    )
+    out = pcc_structured_logs._console_json_line(message, ascii_only=True)
+    assert out.isascii()
+    assert LIMIT - 12 <= len(out) <= LIMIT
+    record = json.loads(out)["pcc"]
+    assert record["level"] == record["source"] == record["session_id"] == robots[:256]
+    head, tail = record["line"].split(MARKER)
+    assert head and tail
+    assert (ESCAPED * 3000).startswith(head) and (ESCAPED * 3000).endswith(tail)
 
 
 class DiscardingWriter:

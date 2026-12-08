@@ -367,11 +367,15 @@ def test_app_sets_the_console_format_from_the_variable(tmp_path, console_json, l
     proc = run_app_child(tmp_path, log_dir=log_dir, console_json=console_json)
     wired = [line for line in proc.stderr.split(b"\n") if b"wired through app" in line]
     assert len(wired) == 1
+    # Where the record was logged, as the text line shows it between its bars.
+    wired_at = APP_CHILD.splitlines().index('logger.info("wired through app")') + 1
+    source = f"__main__:<module>:{wired_at}"
     if console_json:
         record = json.loads(wired[0])["pcc"]
-        assert (record["stream"], record["level"], record["line"]) == (
+        assert (record["stream"], record["level"], record["source"], record["line"]) == (
             "app",
             "INFO",
+            source,
             "wired through app",
         )
         assert "session_id" not in record
@@ -381,6 +385,7 @@ def test_app_sets_the_console_format_from_the_variable(tmp_path, console_json, l
         assert "robot \U0001f916" in lines
     else:
         assert APP_TEXT_LINE.fullmatch(wired[0])
+        assert f"| {source} |".encode() in wired[0]
         assert b'{"pcc":' not in proc.stderr
     if log_dir:
         records = file_records(tmp_path)

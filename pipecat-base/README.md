@@ -173,13 +173,15 @@ image reads it before `bot.py` runs, so a `.env` file that `bot.py` loads
 can't set it. The line goes to stderr, where the text line goes:
 
 ```json
-{"pcc": {"time": "2026-12-04T15:04:05.123456Z", "stream": "app", "level": "INFO", "session_id": "<session id>", "line": "<message>"}}
+{"pcc": {"time": "2026-12-04T15:04:05.123456Z", "stream": "app", "level": "INFO", "source": "bot:run_bot:42", "session_id": "<session id>", "line": "<message>"}}
 ```
 
 - `time` is when the record was logged, RFC 3339 in UTC.
 - `stream` is always `app`.
 - `level` is the Loguru level name, cut to 256 characters. `PIPECAT_LOG_LEVEL`
   filters these records as it does the text lines.
+- `source` is where the record was logged, `module:function:line` as the text
+  line shows it, cut to 256 characters.
 - `session_id` is the session the record was logged in, as a string. It is
   omitted outside a session, and when it is longer than 256 characters.
 - `line` is the message, followed by the exception when there is one, as a

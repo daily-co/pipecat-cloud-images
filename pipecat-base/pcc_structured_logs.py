@@ -76,8 +76,9 @@ _MAX_LINE_BYTES = 16 * 1024
 # `line` to this marker.
 _CONSOLE_LINE_LIMIT = 16_000
 _CONSOLE_TRIM_MARKER = " ...[truncated]... "
-# Longer values are left out (a session id) or cut (a level name), so the
-# envelope always leaves room for the marker and the cap holds for any input.
+# Longer values are left out (a session id) or cut (a level name, a source),
+# so the envelope always leaves room for the marker and the cap holds for any
+# input.
 _CONSOLE_FIELD_CHARS = 256
 # What each ASCII character takes inside a JSON string as json writes it, by
 # ensure_ascii (only DEL differs: raw, or \u007f).
@@ -302,7 +303,7 @@ def _fit_console_line(payload, ascii_only: bool) -> bytes:
 def _console_json_line(message, ascii_only: bool = False) -> str:
     """One framework record as a JSON console line, without its newline.
 
-    ``{"pcc": {"time", "stream", "level", "session_id", "line"}}``. Only
+    ``{"pcc": {"time", "stream", "level", "source", "session_id", "line"}}``. Only
     ``pcc`` sits at the top level, so a collector that merges a line's keys
     into its own record, and stamps that record's ``@timestamp`` itself, has
     nothing to collide with. With *ascii_only*, everything past ASCII is a
@@ -311,6 +312,8 @@ def _console_json_line(message, ascii_only: bool = False) -> str:
     - ``time``: the record's, RFC 3339 in UTC with microseconds.
     - ``stream``: always ``"app"``; only framework records come this way.
     - ``level``: the Loguru level name, cut to _CONSOLE_FIELD_CHARS.
+    - ``source``: where the record was logged, ``module:function:line`` as
+      the text format shows it, cut to _CONSOLE_FIELD_CHARS.
     - ``session_id``: as the file lane has it, omitted outside a session, and
       omitted when longer than _CONSOLE_FIELD_CHARS (no index keeps one).
       Always a string: an index that maps it as a keyword rejects a record
@@ -321,10 +324,13 @@ def _console_json_line(message, ascii_only: bool = False) -> str:
     """
     try:
         record = message.record
+        # As app.py's text format renders {name}:{function}:{line}.
+        source = f"{record['name']}:{record['function']}:{record['line']}"
         payload = {
             "time": _utc_time(record["time"]),
             "stream": "app",
             "level": record["level"].name[:_CONSOLE_FIELD_CHARS],
+            "source": source[:_CONSOLE_FIELD_CHARS],
         }
         session_id = _app_session_id(record["extra"])
         if session_id and len(str(session_id)) <= _CONSOLE_FIELD_CHARS:
