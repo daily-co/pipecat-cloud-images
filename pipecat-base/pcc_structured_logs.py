@@ -60,7 +60,7 @@ import os
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -98,6 +98,15 @@ _current_session_id = None  # set by run_bot; the latest session to start on thi
 _clear_timer = None
 _writer = None
 _writer_lock = threading.Lock()
+
+# Held for each write to the saved real stderr: the JSON console sink's, the
+# stderr pump's passthrough, and this module's status lines. A pipe write is
+# atomic only up to PIPE_BUF (4 KiB on Linux), so without it forwarded bytes
+# could land inside a JSON line of up to 16,000. Only the write is held: a
+# holder waits on nothing but that pipe, where the writers it holds up would
+# wait anyway. Nothing under it logs or writes to a captured descriptor, so it
+# never waits on a pump. Reentrant, for a signal handler whose thread holds it.
+_console_lock = threading.RLock()
 
 # The session the running code belongs to. A websocket pod can take its next
 # session while the last one is still finishing, so the slot above can name either.
@@ -354,19 +363,26 @@ def add_console_sink(target_logger, level: str, text_format: str):
     is ``true``: then each record is one JSON line instead (see
     ``_console_json_line``).
     """
-    stream = console_stream() or sys.stderr
+    real_stderr = console_stream()
+    stream = real_stderr or sys.stderr
     if not _console_json:
         return target_logger.add(stream, format=text_format, level=level, filter=console_filter)
     # The size cap counts UTF-8. A stream that writes anything else (a
     # customer's PYTHONIOENCODING, say) gets pure ASCII, which every such
     # encoding writes byte for byte, so what is counted is what is written.
     ascii_only = not _writes_utf8(stream)
+    # Shared with the stderr pump when this is the real stderr it forwards to.
+    # Without capture there is no pump; and should capture start later,
+    # sys.stderr would be a pipe that only a pump holding this lock drains.
+    lock = _console_lock if real_stderr is not None else nullcontext()
 
     def _write(message):
         # One write per record, under the handler's lock, flushed as Loguru
-        # flushes a stream sink.
-        stream.write(_console_json_line(message, ascii_only) + "\n")
-        stream.flush()
+        # flushes a stream sink. The line is built before the lock is taken.
+        line = _console_json_line(message, ascii_only) + "\n"
+        with lock:
+            stream.write(line)
+            stream.flush()
 
     return target_logger.add(
         _write,
@@ -465,8 +481,9 @@ def _report_file_status(message):
     # that diagnostic would itself be captured and fail to write again.
     try:
         stream = _console_stream or sys.stderr
-        stream.write(f"pcc_structured_logs: {message}\n")
-        stream.flush()
+        with _console_lock:
+            stream.write(f"pcc_structured_logs: {message}\n")
+            stream.flush()
     except Exception:
         pass
 
@@ -642,7 +659,19 @@ def _write_all(fd: int, data: bytes):
         view = view[written:]
 
 
-def _pump(read_fd: int, passthrough_fd: int, stream_name: str, writer):
+def _passthrough_lock(saved_fd: int, saved_stderr: int):
+    """The lock a pump forwards to *saved_fd* under.
+
+    ``_console_lock`` when *saved_fd* is the real stderr, or the same file
+    (``2>&1``, a terminal), where the JSON console sink writes. A separate
+    stdout gets none, so a stalled stdout never holds up the sink.
+    """
+    if os.path.samestat(os.fstat(saved_fd), os.fstat(saved_stderr)):
+        return _console_lock
+    return nullcontext()
+
+
+def _pump(read_fd: int, passthrough_fd: int, stream_name: str, writer, passthrough_lock):
     assembler = _LineAssembler()
     while True:
         try:
@@ -652,7 +681,10 @@ def _pump(read_fd: int, passthrough_fd: int, stream_name: str, writer):
         if not chunk:
             break
         try:
-            _write_all(passthrough_fd, chunk)
+            # Only the write is locked: waiting for a chunk to end its line
+            # could hold the sink up for as long as a progress bar runs.
+            with passthrough_lock:
+                _write_all(passthrough_fd, chunk)
         except OSError:
             pass  # keep emitting even if the real stream is gone
         for line in assembler.feed(chunk):
@@ -697,7 +729,7 @@ def install():
         os.close(write_fd)
         threading.Thread(
             target=_pump,
-            args=(read_fd, saved_fd, name, writer),
+            args=(read_fd, saved_fd, name, writer, _passthrough_lock(saved_fd, saved_stderr)),
             name=f"pcc-log-pump-{name}",
             daemon=True,
         ).start()

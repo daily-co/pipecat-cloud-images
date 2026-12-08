@@ -6,6 +6,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -316,6 +318,96 @@ def test_an_oversized_level_name_is_cut():
     record = json.loads(out)["pcc"]
     assert record["level"] == "L" * 256
     assert MARKER in record["line"]
+
+
+class DiscardingWriter:
+    def write_line(self, serialized):
+        pass
+
+
+def test_forwarded_stderr_never_lands_inside_a_json_line(monkeypatch):
+    # The real stderr is a pipe read more slowly than it is written, so a
+    # long JSON line has to wait for room part way through: the moment the
+    # stderr pump's forwarded bytes could get in, but for the shared lock.
+    real_read, real_write = os.pipe()
+    captured_read, captured_write = os.pipe()
+    stream = os.fdopen(os.dup(real_write), "w", buffering=1, encoding="utf-8")
+    monkeypatch.setattr(pcc_structured_logs, "console_stream", lambda: stream)
+    monkeypatch.setattr(pcc_structured_logs, "_console_json", True)
+    received = bytearray()
+
+    def drain():
+        while chunk := os.read(real_read, 1024):
+            received.extend(chunk)
+            time.sleep(0.0002)
+
+    # Output the bot writes to stderr, for as long as the records are logged.
+    noise_line = b"#" * 1000 + b"\n"
+    logged = threading.Event()
+    noise_lines = 0
+
+    def make_noise():
+        nonlocal noise_lines
+        while not logged.is_set():
+            pcc_structured_logs._write_all(captured_write, noise_line)
+            noise_lines += 1
+
+    pump = threading.Thread(
+        target=pcc_structured_logs._pump,
+        args=(
+            captured_read,
+            real_write,
+            "stderr",
+            DiscardingWriter(),
+            pcc_structured_logs._passthrough_lock(real_write, real_write),
+        ),
+        daemon=True,
+    )
+    reader = threading.Thread(target=drain, daemon=True)
+    noise = threading.Thread(target=make_noise, daemon=True)
+    try:
+        pump.start()
+        reader.start()
+        noise.start()
+        with console_sink():
+            for _ in range(40):
+                logger.info("x" * 15_000)
+    finally:
+        logged.set()
+        noise.join(30)
+        os.close(captured_write)
+        pump.join(30)
+        os.close(real_write)
+        stream.close()
+    reader.join(30)
+    os.close(captured_read)
+    os.close(real_read)
+    assert not (noise.is_alive() or pump.is_alive() or reader.is_alive())
+
+    # Every JSON line parses whole, up to its own newline, and every forwarded
+    # byte arrived.
+    output = bytes(received)
+    starts = [match.start() for match in re.finditer(rb'\{"pcc":', output)]
+    assert len(starts) == 40
+    for start in starts:
+        line = output[start : output.index(b"\n", start)]
+        assert json.loads(line)["pcc"]["line"] == "x" * 15_000
+    assert noise_lines and output.count(b"#") == noise_lines * 1000
+
+
+def test_only_the_real_stderr_shares_the_console_lock():
+    stderr_read, stderr_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    also_stderr = os.dup(stderr_write)
+    try:
+        lock = pcc_structured_logs._console_lock
+        assert pcc_structured_logs._passthrough_lock(stderr_write, stderr_write) is lock
+        # 2>&1 or a terminal: one file behind both descriptors.
+        assert pcc_structured_logs._passthrough_lock(also_stderr, stderr_write) is lock
+        assert pcc_structured_logs._passthrough_lock(stdout_write, stderr_write) is not lock
+    finally:
+        for fd in (stderr_read, stderr_write, stdout_read, stdout_write, also_stderr):
+            os.close(fd)
 
 
 def test_raw_record_is_its_message(console):
