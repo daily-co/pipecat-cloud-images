@@ -1,9 +1,14 @@
 """Structured log emission for Pipecat Cloud bot pods.
 
-Active only when the ``PCC_LOG_DIR`` environment variable is set (the PCC
-operator sets it when a region's log-collection lane is enabled). Without it,
-``install()`` and every other entry point are no-ops and the runner behaves
-exactly as before.
+The log-collection lane is active only when the ``PCC_LOG_DIR`` environment
+variable is set (the PCC operator sets it when a region's log-collection lane
+is enabled). Without it, ``install()`` and the lane's other entry points are
+no-ops and the runner behaves exactly as before.
+
+The framework's console sink (``add_console_sink``) is added either way. It
+renders app.py's text format, or, with ``PCC_LOG_CONSOLE_JSON=true``, one JSON
+object per framework record instead, for log collectors that parse JSON lines
+(see ``_console_json_line``). It writes to the real stderr in both formats.
 
 Two lanes feed one JSONL file (``$PCC_LOG_DIR/bot.jsonl``), which an in-pod
 shipper tails:
@@ -48,21 +53,39 @@ in the final microseconds before a hard exit is best-effort. Bots that want
 guaranteed dying words should use the configured framework logger.
 """
 
+import codecs
 import json
 import logging
 import os
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from os import environ
 
 # Emission cap per captured line; passthrough is unaffected (raw bytes are
 # always forwarded verbatim).
 _MAX_LINE_BYTES = 16 * 1024
+
+# The most a JSON console line may take, all of it, in UTF-8 after escaping:
+# under the 16,384 bytes at which a container runtime splits a log line, so
+# no record has to be put back together. A longer one loses the middle of its
+# `line` to this marker.
+_CONSOLE_LINE_LIMIT = 16_000
+_CONSOLE_TRIM_MARKER = " ...[truncated]... "
+# Longer values are left out (a session id) or cut (a level name, a source),
+# so the envelope always leaves room for the marker and the cap holds for any
+# input.
+_CONSOLE_FIELD_CHARS = 256
+# What each ASCII character takes inside a JSON string as json writes it, by
+# ensure_ascii (only DEL differs: raw, or \u007f).
+_ASCII_ESCAPED_BYTES = {
+    ascii_only: [len(json.dumps(chr(code), ensure_ascii=ascii_only)) - 2 for code in range(128)]
+    for ascii_only in (False, True)
+}
 
 _LOG_FILE_NAME = "bot.jsonl"
 _ROTATION_BYTES = 64_000_000  # safety valve; the shipper tails continuously
@@ -77,6 +100,30 @@ _clear_timer = None
 _writer = None
 _writer_lock = threading.Lock()
 
+# Held for each write this module makes to the saved real stderr: the JSON
+# console sink's, the stderr pump's passthrough, and the status lines. A pipe
+# write is atomic only up to PIPE_BUF (4 KiB on Linux), so without it
+# forwarded bytes could land inside a JSON line of up to 16,000. Only the
+# write is held: a holder waits on nothing but that pipe, where the writers it
+# holds up would wait anyway. Nothing under it logs or writes to a captured
+# descriptor, so it never waits on a pump. Reentrant, for a signal handler
+# whose thread holds it. The sink and the status lines look it up at each
+# write, since a forked child replaces it (below); pumps, which no child has,
+# take it at install.
+_console_lock = threading.RLock()
+
+
+def _replace_console_lock():
+    # In a forked child: the thread that held the lock at fork, a pump say,
+    # doesn't exist there, so the child's copy could stay held for good. The
+    # child has no pumps, and takes a fresh lock.
+    global _console_lock
+    _console_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_replace_console_lock)
+
 # The session the running code belongs to. A websocket pod can take its next
 # session while the last one is still finishing, so the slot above can name either.
 _session_context: ContextVar[str | None] = ContextVar("pcc_session", default=None)
@@ -84,6 +131,11 @@ _session_context: ContextVar[str | None] = ContextVar("pcc_session", default=Non
 # What the platform set, read as this module loads. app.py imports it before the
 # customer's bot, so a bot calling load_dotenv(override=True) can't loosen it.
 _platform_exclude_content = environ.get("PCC_EXCLUDE_CONTENT", "")
+
+# The console format, read as this module loads for the same reason: what the
+# deployment's environment says holds, whatever the bot's import does to it.
+# Off unless set to "true".
+_console_json = environ.get("PCC_LOG_CONSOLE_JSON", "").strip().lower() == "true"
 
 # How long the session slot lingers after a session ends. The pump threads
 # emit captured lines asynchronously, so output written in a session's final
@@ -176,6 +228,200 @@ def console_filter(record) -> bool:
     return "pcc_stream" not in record["extra"]
 
 
+def _app_session_id(extra):
+    """The session a framework record names, or None.
+
+    "NONE" is app.py's default outside a session, so it names none.
+    """
+    session_id = extra.get("session_id")
+    if session_id and session_id != "NONE":
+        return session_id
+    return None
+
+
+def _utc_time(moment) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _escaped_bytes(char: str, ascii_only: bool) -> int:
+    """What *char* takes inside a JSON console line, in bytes."""
+    code = ord(char)
+    if code < 128:
+        return _ASCII_ESCAPED_BYTES[ascii_only][code]
+    if ascii_only:
+        return 12 if code > 0xFFFF else 6  # \uXXXX, or a surrogate pair of them
+    if 0xD800 <= code <= 0xDFFF:
+        return 6  # a lone surrogate, written as \udcxx (see _encode_console)
+    return len(char.encode("utf-8"))
+
+
+def _encode_console(payload, ascii_only: bool) -> bytes:
+    # This line replaces the text one, so a value the bot bound that JSON
+    # can't encode is written as its str rather than lose the line. A lone
+    # surrogate (an undecodable file name, say) has no UTF-8 form; it becomes
+    # a \u escape, so the bytes measured are the bytes written.
+    text = json.dumps({"pcc": payload}, ensure_ascii=ascii_only, separators=(",", ":"), default=str)
+    return text.encode("utf-8", errors="backslashreplace")
+
+
+def _trim_middle(line: str, room: int, ascii_only: bool) -> str:
+    """*line*'s head and tail around the marker, taking at most *room* bytes
+    escaped, half for each end; the tail gets what the head leaves."""
+    head_end = used = 0
+    for char in line:
+        cost = _escaped_bytes(char, ascii_only)
+        if used + cost > room // 2:
+            break
+        used += cost
+        head_end += 1
+    tail_start = len(line)
+    while tail_start > head_end:
+        cost = _escaped_bytes(line[tail_start - 1], ascii_only)
+        if used + cost > room:
+            break
+        used += cost
+        tail_start -= 1
+    return line[:head_end] + _CONSOLE_TRIM_MARKER + line[tail_start:]
+
+
+def _fit_console_line(payload, ascii_only: bool) -> bytes:
+    """*payload* as a JSON console line within _CONSOLE_LINE_LIMIT bytes.
+
+    An over-long ``line`` keeps its head and its tail, each about half the
+    room, and loses the middle. The tail holds an exception's type and
+    message unless that last line alone is longer than its half. What the
+    trim may take is computed from the escaped sizes, then checked by
+    measuring.
+    """
+    line = payload["line"]
+    # Every character takes at least a byte: a line this long is over without
+    # encoding it, which matters for a record of megabytes.
+    if len(line) <= _CONSOLE_LINE_LIMIT:
+        encoded = _encode_console(payload, ascii_only)
+        if len(encoded) <= _CONSOLE_LINE_LIMIT:
+            return encoded
+    payload["line"] = _CONSOLE_TRIM_MARKER
+    room = _CONSOLE_LINE_LIMIT - len(_encode_console(payload, ascii_only))
+    while True:
+        payload["line"] = _trim_middle(line, max(room, 0), ascii_only)
+        encoded = _encode_console(payload, ascii_only)
+        over = len(encoded) - _CONSOLE_LINE_LIMIT
+        # _escaped_bytes counts what json writes, so the first pass fits.
+        # Measuring again means a miscount shortens the line rather than
+        # writing one past the limit. The envelope's fields are bounded
+        # (_CONSOLE_FIELD_CHARS), so the marker alone always fits.
+        if over <= 0 or room <= 0:
+            return encoded
+        room -= over
+
+
+def _console_json_line(message, ascii_only: bool = False) -> str:
+    """One framework record as a JSON console line, without its newline.
+
+    ``{"pcc": {"time", "stream", "level", "source", "session_id", "line"}}``. Only
+    ``pcc`` sits at the top level, so a collector that merges a line's keys
+    into its own record, and stamps that record's ``@timestamp`` itself, has
+    nothing to collide with. With *ascii_only*, everything past ASCII is a
+    JSON escape, for a stream that doesn't write UTF-8.
+
+    - ``time``: the record's, RFC 3339 in UTC with microseconds.
+    - ``stream``: always ``"app"``; only framework records come this way.
+    - ``level``: the Loguru level name, cut to _CONSOLE_FIELD_CHARS.
+    - ``source``: where the record was logged, ``module:function:line`` as
+      the text format shows it, cut to _CONSOLE_FIELD_CHARS.
+    - ``session_id``: as the file lane has it, omitted outside a session, and
+      omitted when longer than _CONSOLE_FIELD_CHARS (no index keeps one).
+      Always a string: an index that maps it as a keyword rejects a record
+      whose session id is an object.
+    - ``line``: the message and any exception, as a standard traceback
+      without variable values (see add_console_sink). The middle goes when
+      the whole line would pass _CONSOLE_LINE_LIMIT.
+    """
+    try:
+        record = message.record
+        # As app.py's text format renders {name}:{function}:{line}.
+        source = f"{record['name']}:{record['function']}:{record['line']}"
+        payload = {
+            "time": _utc_time(record["time"]),
+            "stream": "app",
+            "level": record["level"].name[:_CONSOLE_FIELD_CHARS],
+            "source": source[:_CONSOLE_FIELD_CHARS],
+        }
+        session_id = _app_session_id(record["extra"])
+        if session_id and len(str(session_id)) <= _CONSOLE_FIELD_CHARS:
+            payload["session_id"] = str(session_id)
+        # The sink's "{message}" format, to which Loguru appends its terminator
+        # and the formatted exception. A raw record is its message alone.
+        payload["line"] = str(message).removesuffix("\n")
+        return _fit_console_line(payload, ascii_only).decode("utf-8")
+    except Exception:
+        # Never let serialization break logging; a marker shaped like any
+        # other record instead, as _serialize writes for the file lane.
+        marker = {
+            "time": _utc_time(datetime.now(timezone.utc)),
+            "stream": "app",
+            "level": "ERROR",
+        }
+        if _current_session_id:
+            marker["session_id"] = _current_session_id
+        marker["line"] = "<pcc_structured_logs: serialization failed>"
+        return json.dumps({"pcc": marker})
+
+
+def _writes_utf8(stream) -> bool:
+    try:
+        return codecs.lookup(stream.encoding).name == "utf-8"
+    except (AttributeError, TypeError, LookupError):
+        return False
+
+
+def add_console_sink(target_logger, level: str, text_format: str):
+    """Add the framework's console sink to *target_logger*; returns its id.
+
+    It writes to ``console_stream()`` once capture is installed, otherwise to
+    ``sys.stderr``: the real stderr either way, so the capture never collects
+    a second copy. It renders *text_format*, unless ``PCC_LOG_CONSOLE_JSON``
+    is ``true``: then each record is one JSON line instead (see
+    ``_console_json_line``).
+    """
+    real_stderr = console_stream()
+    stream = real_stderr or sys.stderr
+    if not _console_json:
+        return target_logger.add(stream, format=text_format, level=level, filter=console_filter)
+    # The size cap counts UTF-8. A stream that writes anything else (a
+    # customer's PYTHONIOENCODING, say) gets pure ASCII, which every such
+    # encoding writes byte for byte, so what is counted is what is written.
+    ascii_only = not _writes_utf8(stream)
+    # Shared with the stderr pump when this is the real stderr it forwards to.
+    # Without capture there is no pump; and should capture start later,
+    # sys.stderr would be a pipe that only a pump holding this lock drains.
+    locked = real_stderr is not None
+
+    def _write(message):
+        # One write per record, under the handler's lock, flushed as Loguru
+        # flushes a stream sink. The line is built before the lock is taken,
+        # and the lock is the module's at this moment: a forked child's own.
+        line = _console_json_line(message, ascii_only) + "\n"
+        with _console_lock if locked else nullcontext():
+            stream.write(line)
+            stream.flush()
+
+    return target_logger.add(
+        _write,
+        # A string format, so Loguru appends the formatted exception
+        # (_console_json_line takes the terminator off).
+        format="{message}",
+        level=level,
+        filter=console_filter,
+        colorize=False,
+        # A standard traceback: from where it was caught, and no variable
+        # values. A local can hold a platform-held token, and these lines are
+        # collected into what the customer reads. The text sink is unchanged.
+        backtrace=False,
+        diagnose=False,
+    )
+
+
 def _serialize(record) -> str:
     try:
         extra = record["extra"]
@@ -183,8 +429,8 @@ def _serialize(record) -> str:
         payload = {"@timestamp": record["time"].isoformat(), "stream": stream}
         if stream == "app":
             payload["level"] = record["level"].name
-            session_id = extra.get("session_id")
-            if session_id and session_id != "NONE":
+            session_id = _app_session_id(extra)
+            if session_id:
                 payload["session_id"] = session_id
         else:
             if _current_session_id:
@@ -257,8 +503,9 @@ def _report_file_status(message):
     # that diagnostic would itself be captured and fail to write again.
     try:
         stream = _console_stream or sys.stderr
-        stream.write(f"pcc_structured_logs: {message}\n")
-        stream.flush()
+        with _console_lock:
+            stream.write(f"pcc_structured_logs: {message}\n")
+            stream.flush()
     except Exception:
         pass
 
@@ -434,7 +681,19 @@ def _write_all(fd: int, data: bytes):
         view = view[written:]
 
 
-def _pump(read_fd: int, passthrough_fd: int, stream_name: str, writer):
+def _passthrough_lock(saved_fd: int, saved_stderr: int):
+    """The lock a pump forwards to *saved_fd* under.
+
+    ``_console_lock`` when *saved_fd* is the real stderr, or the same file
+    (``2>&1``, a terminal), where the JSON console sink writes. A separate
+    stdout gets none, so a stalled stdout never holds up the sink.
+    """
+    if os.path.samestat(os.fstat(saved_fd), os.fstat(saved_stderr)):
+        return _console_lock
+    return nullcontext()
+
+
+def _pump(read_fd: int, passthrough_fd: int, stream_name: str, writer, passthrough_lock):
     assembler = _LineAssembler()
     while True:
         try:
@@ -444,7 +703,10 @@ def _pump(read_fd: int, passthrough_fd: int, stream_name: str, writer):
         if not chunk:
             break
         try:
-            _write_all(passthrough_fd, chunk)
+            # Only the write is locked: waiting for a chunk to end its line
+            # could hold the sink up for as long as a progress bar runs.
+            with passthrough_lock:
+                _write_all(passthrough_fd, chunk)
         except OSError:
             pass  # keep emitting even if the real stream is gone
         for line in assembler.feed(chunk):
@@ -489,7 +751,7 @@ def install():
         os.close(write_fd)
         threading.Thread(
             target=_pump,
-            args=(read_fd, saved_fd, name, writer),
+            args=(read_fd, saved_fd, name, writer, _passthrough_lock(saved_fd, saved_stderr)),
             name=f"pcc-log-pump-{name}",
             daemon=True,
         ).start()

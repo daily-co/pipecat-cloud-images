@@ -27,6 +27,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Pipecat Cloud only sends a configuration to an agent on this version or
   newer.
 
+- `PCC_LOG_CONSOLE_JSON=true` writes the framework logger's console output as
+  one JSON object per line instead of text, for log collectors that parse JSON
+  log lines into fields. Each line is
+  `{"pcc": {"time", "stream", "level", "source", "session_id", "line"}}`:
+  `time` in UTC, `stream` always `app`, `source` the `module:function:line`
+  the text line shows, `session_id` omitted outside a session, and `line` the
+  message plus any exception as a standard traceback without variable values.
+  A line longer than 16,000 bytes loses the middle of `line`, keeping about
+  8,000 bytes from each end, so the end holds an exception's type and
+  message unless that text alone is longer. It goes to stderr, as the text
+  line does. It is off by default; `true` in any case turns it on, and it is
+  read before `bot.py` runs. With it unset the console is unchanged. What the
+  bot prints and logs written while `bot.py` imports stay as they are, and so
+  does `bot.jsonl` with structured log collection on.
+
 ### Fixed
 
 - A SmallWebRTC session's body, flow and agent configuration now reach only
