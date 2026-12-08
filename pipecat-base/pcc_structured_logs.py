@@ -100,14 +100,29 @@ _clear_timer = None
 _writer = None
 _writer_lock = threading.Lock()
 
-# Held for each write to the saved real stderr: the JSON console sink's, the
-# stderr pump's passthrough, and this module's status lines. A pipe write is
-# atomic only up to PIPE_BUF (4 KiB on Linux), so without it forwarded bytes
-# could land inside a JSON line of up to 16,000. Only the write is held: a
-# holder waits on nothing but that pipe, where the writers it holds up would
-# wait anyway. Nothing under it logs or writes to a captured descriptor, so it
-# never waits on a pump. Reentrant, for a signal handler whose thread holds it.
+# Held for each write this module makes to the saved real stderr: the JSON
+# console sink's, the stderr pump's passthrough, and the status lines. A pipe
+# write is atomic only up to PIPE_BUF (4 KiB on Linux), so without it
+# forwarded bytes could land inside a JSON line of up to 16,000. Only the
+# write is held: a holder waits on nothing but that pipe, where the writers it
+# holds up would wait anyway. Nothing under it logs or writes to a captured
+# descriptor, so it never waits on a pump. Reentrant, for a signal handler
+# whose thread holds it. The sink and the status lines look it up at each
+# write, since a forked child replaces it (below); pumps, which no child has,
+# take it at install.
 _console_lock = threading.RLock()
+
+
+def _replace_console_lock():
+    # In a forked child: the thread that held the lock at fork, a pump say,
+    # doesn't exist there, so the child's copy could stay held for good. The
+    # child has no pumps, and takes a fresh lock.
+    global _console_lock
+    _console_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_replace_console_lock)
 
 # The session the running code belongs to. A websocket pod can take its next
 # session while the last one is still finishing, so the slot above can name either.
@@ -380,13 +395,14 @@ def add_console_sink(target_logger, level: str, text_format: str):
     # Shared with the stderr pump when this is the real stderr it forwards to.
     # Without capture there is no pump; and should capture start later,
     # sys.stderr would be a pipe that only a pump holding this lock drains.
-    lock = _console_lock if real_stderr is not None else nullcontext()
+    locked = real_stderr is not None
 
     def _write(message):
         # One write per record, under the handler's lock, flushed as Loguru
-        # flushes a stream sink. The line is built before the lock is taken.
+        # flushes a stream sink. The line is built before the lock is taken,
+        # and the lock is the module's at this moment: a forked child's own.
         line = _console_json_line(message, ascii_only) + "\n"
-        with lock:
+        with _console_lock if locked else nullcontext():
             stream.write(line)
             stream.flush()
 

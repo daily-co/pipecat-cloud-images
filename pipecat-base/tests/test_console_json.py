@@ -4,10 +4,12 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
+import warnings
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -447,6 +449,45 @@ def test_forwarded_stderr_never_lands_inside_a_json_line(monkeypatch):
         line = output[start : output.index(b"\n", start)]
         assert json.loads(line)["pcc"]["line"] == "x" * 15_000
     assert noise_lines and output.count(b"#") == noise_lines * 1000
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_logs_though_the_lock_was_held_at_fork(console):
+    # A pump forwarding at the moment the bot forks a worker: the thread that
+    # holds the lock doesn't exist in the child.
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with pcc_structured_logs._console_lock:
+            held.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+        assert held.wait(5)
+        with console_sink():
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    logger.info("from the child")
+                    code = 0
+                finally:
+                    os._exit(code)
+            deadline = time.monotonic() + 5
+            while not (status := os.waitpid(pid, os.WNOHANG))[0]:
+                if time.monotonic() > deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    pytest.fail("the forked child hung on its first record")
+                time.sleep(0.02)
+        assert os.waitstatus_to_exitcode(status[1]) == 0
+    finally:
+        release.set()
+        holder.join(5)
 
 
 def test_only_the_real_stderr_shares_the_console_lock():

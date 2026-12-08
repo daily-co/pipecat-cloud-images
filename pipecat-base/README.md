@@ -201,9 +201,11 @@ before `bot.py` finishes importing, and output from Loguru handlers the bot
 adds itself. A record logged while something else has left an unfinished line
 on stderr, such as a progress bar redrawn with `\r`, joins the end of that
 line. A collector can't parse that line as JSON, so the record is missing
-from structured queries. With structured log collection on, `bot.jsonl` is
-unchanged too, and the JSON line bypasses the capture, so the file never holds
-a second copy.
+from structured queries. A record over 4 KiB can go the same way when the bot
+forks worker processes, such as with `multiprocessing`: stderr output from
+another process can land inside it. With structured log collection on,
+`bot.jsonl` is unchanged too, and the JSON line bypasses the capture, so the
+file never holds a second copy.
 
 ## Releasing New Versions
 
