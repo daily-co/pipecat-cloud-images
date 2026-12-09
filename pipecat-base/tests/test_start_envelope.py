@@ -256,7 +256,7 @@ class TestSmallWebRTCDetour:
         monkeypatch.setitem(
             app.GLOBALS,
             app._WEBRTC_STASH_KEY,
-            app._WebRTCStash("sess-1241", {"u": 1}, FLOW, None),
+            app._WebRTCStash("sess-1241", {"u": 1}, FLOW, None, None),
         )
 
         args = app.pcc_pipecat_compat.build(

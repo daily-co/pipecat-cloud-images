@@ -470,13 +470,38 @@ def offers(monkeypatch):
     return seen
 
 
-def _webrtc_start(session_id, config):
+@pytest.fixture
+def budgets(monkeypatch):
+    """The session budget each offer's bot is run under, in order."""
+    from pipecatcloud.agent import SmallWebRTCSessionArguments
+
+    seen = []
+    read_budget = app._session_budget_seconds
+
+    def recording_read():
+        budget = read_budget()
+        seen.append(budget)
+        return budget
+
+    async def idle_bot(args):
+        return None
+
+    monkeypatch.setattr(
+        app, "SmallWebRTCSessionArguments", SmallWebRTCSessionArguments, raising=False
+    )
+    monkeypatch.setattr(app, "_session_budget_seconds", recording_read)
+    monkeypatch.setattr(app, "bot", idle_bot)
+    return seen
+
+
+def _webrtc_start(session_id, config, budget=None):
     """A webrtc /bot request carrying an agent configuration, as a task."""
     return asyncio.create_task(
         app.handle_bot_request(
             body={"body": {"for": session_id}, "agent_config": config},
             x_daily_session_id=session_id,
             x_daily_transport_type="webrtc",
+            x_pcc_max_session_seconds=budget,
             x_pcc_start_envelope=MARKER,
         )
     )
@@ -511,7 +536,7 @@ class TestSmallWebRTCDetour:
     async def test_the_config_waits_for_its_own_offer_and_is_dropped_after(self, manager, offers):
         start = _webrtc_start("sess-a", CONFIG_A)
         await _until_waiting(manager)
-        assert _stash() == app._WebRTCStash("sess-a", {"for": "sess-a"}, None, CONFIG_A)
+        assert _stash() == app._WebRTCStash("sess-a", {"for": "sess-a"}, None, CONFIG_A, None)
 
         await _offer("sess-a")
         await asyncio.wait_for(start, 5)
@@ -543,6 +568,25 @@ class TestSmallWebRTCDetour:
         assert offers[0].agent_config == CONFIG_A
         assert offers[0].body == {"for": "sess-a"}
         assert not any("for session b" in line for line in logs)
+
+    @pytest.mark.parametrize("refused_budget", ["3600", None])
+    @sync
+    async def test_a_refused_session_leaves_the_waiting_ones_budget(
+        self, manager, budgets, refused_budget
+    ):
+        # The /bot handler sets the budget before anything can refuse the
+        # request, so B's refusal comes after it has replaced A's.
+        start_a = _webrtc_start("sess-a", CONFIG_A, budget="60")
+        await _until_waiting(manager)
+
+        with pytest.raises(HTTPException) as refused:
+            await _webrtc_start("sess-b", CONFIG_B, budget=refused_budget)
+        assert refused.value.status_code == 409
+
+        await _offer("sess-a")
+        await asyncio.wait_for(start_a, 5)
+
+        assert budgets == [60.0]
 
     @sync
     async def test_a_late_offer_from_an_earlier_session_gets_nothing(
@@ -607,7 +651,7 @@ class TestSmallWebRTCDetour:
         ],
     )
     def test_which_offers_a_stash_belongs_to(self, stashed, offered, matches):
-        assert app._WebRTCStash(stashed, None, None, CONFIG).belongs_to(offered) is matches
+        assert app._WebRTCStash(stashed, None, None, CONFIG, None).belongs_to(offered) is matches
 
     @sync
     async def test_an_offer_with_nothing_stashed_has_none(self, manager, offers):

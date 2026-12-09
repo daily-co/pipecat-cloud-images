@@ -494,9 +494,9 @@ if feature_manager.is_enabled(FeatureKeys.SMALL_WEBRTC_SESSION):
 
 
 # A SmallWebRTC session is started by two requests. Its /bot request carries
-# the session's body, flow and agent configuration, but only waits for the
-# connection; the bot runs from the later /api/offer request, which never saw
-# any of them. So the /bot request leaves them here for its own session's
+# the session's body, flow, agent configuration and budget, but only waits for
+# the connection; the bot runs from the later /api/offer request, which never
+# saw any of them. So the /bot request leaves them here for its own session's
 # offer, from when it starts waiting until the wait ends.
 _WEBRTC_STASH_KEY = "pipecat_webrtc_stash"
 
@@ -508,6 +508,7 @@ class _WebRTCStash(NamedTuple):
     body: object
     flow_config: Optional[str]
     agent_config: Optional[str]
+    budget: Optional[float]
 
     def belongs_to(self, session_id: Optional[str]) -> bool:
         """Whether a request for ``session_id`` is this stash's session.
@@ -545,6 +546,9 @@ async def _wait_for_webrtc(session_manager, args: SessionArguments) -> None:
         body=args.body,
         flow_config=getattr(args, "flow_config", None),
         agent_config=getattr(args, "agent_config", None),
+        # This request's handler set it, and nothing since has let another
+        # request run.
+        budget=GLOBALS.get(_BUDGET_KEY),
     )
     GLOBALS[_WEBRTC_STASH_KEY] = stash
     try:
@@ -581,8 +585,12 @@ def _collect_webrtc_stash(session_manager, args: SessionArguments) -> None:
     else:
         logger.info("Received the webrtc_connection from Pipecat Cloud, cancelling the timeout")
         session_manager.cancel_timeout()
-    if stash is not None and not args.body:
-        args.body = stash.body
+    if stash is not None:
+        if not args.body:
+            args.body = stash.body
+        # The bot reads its budget from GLOBALS, where any /bot request since
+        # this session's, a refused one included, may have replaced it.
+        GLOBALS[_BUDGET_KEY] = stash.budget
     if getattr(args, "flow_config", None) is None:
         _attach_flow_config(args, stash.flow_config if stash else None)
     if getattr(args, "agent_config", None) is None:
@@ -916,10 +924,12 @@ async def handle_bot_request(
     x_moq_relay_url: Annotated[str | None, Header()] = None,
     x_moq_namespace: Annotated[str | None, Header()] = None,
 ):
-    # Stashed rather than passed down because SmallWebRTC runs the bot from a
-    # different request: this one only waits for the WebRTC connection, and the
-    # actual bot() call happens in the /api/offer background task, which never
-    # sees these headers. Same reason the body is stashed (_WebRTCStash).
+    # Left in GLOBALS rather than passed down because SmallWebRTC runs the bot
+    # from a different request: this one only waits for the WebRTC connection,
+    # and the actual bot() call happens in the /api/offer background task,
+    # which never sees these headers. Any /bot request arriving in between, even
+    # one that is then refused, sets this again, so the wait also keeps its
+    # session's budget in _WebRTCStash, and its offer puts it back.
     GLOBALS[_BUDGET_KEY] = _parse_budget(x_pcc_max_session_seconds)
 
     body, flow_config, agent_config = _split_start_envelope(body, x_pcc_start_envelope)

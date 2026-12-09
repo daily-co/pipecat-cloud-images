@@ -229,7 +229,7 @@ async def test_a_cancellation_during_the_end_still_frees_the_session(monkeypatch
     monkeypatch.setitem(
         app.GLOBALS,
         app._WEBRTC_STASH_KEY,
-        app._WebRTCStash("sess-1", {"stale": True}, "stale-flow", "stale-config"),
+        app._WebRTCStash("sess-1", {"stale": True}, "stale-flow", "stale-config", None),
     )
 
     session = asyncio.create_task(app.run_bot(_args("sess-1")))
