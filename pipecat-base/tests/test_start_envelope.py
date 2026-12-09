@@ -56,7 +56,7 @@ FLOW = "initial_node: greet\nnodes:\n  greet:\n    task_messages: []\n"
 def _clean_globals():
     # The session body is stashed in the same place as the flow, so a test that
     # leaves one behind would seed the next one.
-    keys = (app._BUDGET_KEY, app._FLOW_CONFIG_KEY, "pipecat_session_body")
+    keys = (app._BUDGET_KEY, app._WEBRTC_STASH_KEY)
     for key in keys:
         app.GLOBALS.pop(key, None)
     yield
@@ -82,15 +82,15 @@ class TestSplitStartEnvelope:
 
     def test_an_unmarked_body_is_the_session_body(self):
         body = {"user": "alice"}
-        assert app._split_start_envelope(body, None) == (body, None)
+        assert app._split_start_envelope(body, None) == (body, None, None)
 
     def test_an_unmarked_body_shaped_like_an_envelope_is_left_alone(self):
         lookalike = {"body": {"real": "payload"}, "flow_config": "nope"}
-        assert app._split_start_envelope(lookalike, None) == (lookalike, None)
+        assert app._split_start_envelope(lookalike, None) == (lookalike, None, None)
 
     def test_a_marked_body_splits(self):
         envelope = {"body": {"user": "alice"}, "flow_config": FLOW}
-        assert app._split_start_envelope(envelope, "1") == ({"user": "alice"}, FLOW)
+        assert app._split_start_envelope(envelope, "1") == ({"user": "alice"}, FLOW, None)
 
     @pytest.mark.parametrize(
         "body",
@@ -104,12 +104,14 @@ class TestSplitStartEnvelope:
         with pytest.raises(HTTPException) as excinfo:
             app._split_start_envelope(body, "1")
         assert excinfo.value.status_code == 400
+        assert excinfo.value.detail == "start envelope needs both 'body' and 'flow_config'"
 
     def test_an_unknown_envelope_version_is_refused(self):
         envelope = {"body": {}, "flow_config": FLOW}
         with pytest.raises(HTTPException) as excinfo:
             app._split_start_envelope(envelope, "99")
         assert excinfo.value.status_code == 400
+        assert excinfo.value.detail == "unsupported start envelope version '99'"
 
     @pytest.mark.parametrize("flow_config", [None, "", " \n\t", 42, {"initial_node": "greet"}])
     def test_a_flow_that_is_not_text_is_refused(self, flow_config):
@@ -120,6 +122,7 @@ class TestSplitStartEnvelope:
         with pytest.raises(HTTPException) as excinfo:
             app._split_start_envelope({"body": {}, "flow_config": flow_config}, "1")
         assert excinfo.value.status_code == 400
+        assert excinfo.value.detail == "start envelope 'flow_config' must be non-empty text"
 
 
 class TestBotRequest:
@@ -191,23 +194,36 @@ class TestAttachFlowConfig:
         assert args.flow_config is None
 
 
+class _Manager:
+    """A SmallWebRTC session manager whose wait sees what was stashed for it."""
+
+    def __init__(self, wait_error=None):
+        self.wait_error = wait_error
+        self.seen = None
+
+    def is_waiting(self):
+        return False
+
+    async def wait_for_webrtc(self):
+        self.seen = app.GLOBALS.get(app._WEBRTC_STASH_KEY)
+        if self.wait_error is not None:
+            raise self.wait_error
+
+    def cancel_timeout(self):
+        return None
+
+    def complete_session(self):
+        return None
+
+
 class TestSmallWebRTCDetour:
     """The bot runs from a later request that never saw the /bot headers."""
 
     @sync
     async def test_the_flow_waits_with_the_session_body(self, monkeypatch):
         # The /bot request only waits for the connection, so it stashes both.
-        class _Manager:
-            async def wait_for_webrtc(self):
-                return None
-
-            def cancel_timeout(self):
-                return None
-
-            def complete_session(self):
-                return None
-
-        monkeypatch.setitem(app.GLOBALS, "session_manager", _Manager())
+        manager = _Manager()
+        monkeypatch.setitem(app.GLOBALS, "session_manager", manager)
         args = app.pcc_pipecat_compat.build(
             app.PipecatSessionArguments, session_id="sess-1241", body={"u": 1}
         )
@@ -215,19 +231,15 @@ class TestSmallWebRTCDetour:
 
         await app.run_bot(args, "webrtc")
 
-        assert app.GLOBALS["pipecat_session_body"] == {"u": 1}
-        assert app.GLOBALS[app._FLOW_CONFIG_KEY] == FLOW
+        assert manager.seen.session_id == "sess-1241"
+        assert manager.seen.body == {"u": 1}
+        assert manager.seen.flow_config == FLOW
+        # Dropped once the wait is over.
+        assert app.GLOBALS[app._WEBRTC_STASH_KEY] is None
 
     @sync
     async def test_the_offer_side_collects_the_flow_and_clears_it(self, monkeypatch):
         from pipecatcloud.agent import SmallWebRTCSessionArguments
-
-        class _Manager:
-            def cancel_timeout(self):
-                return None
-
-            def complete_session(self):
-                return None
 
         captured = {}
 
@@ -241,8 +253,11 @@ class TestSmallWebRTCDetour:
         )
         monkeypatch.setattr(app, "_run_bot_with_budget", fake_run_with_budget)
         monkeypatch.setitem(app.GLOBALS, "session_manager", _Manager())
-        monkeypatch.setitem(app.GLOBALS, "pipecat_session_body", {"u": 1})
-        monkeypatch.setitem(app.GLOBALS, app._FLOW_CONFIG_KEY, FLOW)
+        monkeypatch.setitem(
+            app.GLOBALS,
+            app._WEBRTC_STASH_KEY,
+            app._WebRTCStash("sess-1241", {"u": 1}, FLOW, None, None),
+        )
 
         args = app.pcc_pipecat_compat.build(
             SmallWebRTCSessionArguments, session_id="sess-1241", webrtc_connection=None, body=None
@@ -253,22 +268,16 @@ class TestSmallWebRTCDetour:
         assert captured["args"].body == {"u": 1}
         # Cleared when the session ends, so the next session on this pod starts
         # with neither.
-        assert app.GLOBALS[app._FLOW_CONFIG_KEY] is None
-        assert app.GLOBALS["pipecat_session_body"] is None
+        assert app.GLOBALS[app._WEBRTC_STASH_KEY] is None
 
     @sync
     async def test_a_connection_that_never_arrives_leaves_nothing_behind(self, monkeypatch):
         # Without this the stash outlives the failed session, and the next one
         # to run on the pod picks it up — including a session that builds its
         # own arguments and never had a /bot request of its own.
-        class _Manager:
-            async def wait_for_webrtc(self):
-                raise TimeoutError("no offer arrived")
-
-            def complete_session(self):
-                return None
-
-        monkeypatch.setitem(app.GLOBALS, "session_manager", _Manager())
+        monkeypatch.setitem(
+            app.GLOBALS, "session_manager", _Manager(TimeoutError("no offer arrived"))
+        )
         args = app.pcc_pipecat_compat.build(
             app.PipecatSessionArguments, session_id="sess-1241", body={"u": 1}
         )
@@ -277,5 +286,4 @@ class TestSmallWebRTCDetour:
         with pytest.raises(TimeoutError):
             await app.run_bot(args, "webrtc")
 
-        assert app.GLOBALS[app._FLOW_CONFIG_KEY] is None
-        assert app.GLOBALS["pipecat_session_body"] is None
+        assert app.GLOBALS[app._WEBRTC_STASH_KEY] is None

@@ -188,6 +188,9 @@ async def test_a_session_that_gave_up_publishing_publishes_no_end(monkeypatch):
 class _WaitingSessionManager:
     """A SmallWebRTC session manager whose connection arrives at once."""
 
+    def is_waiting(self):
+        return False
+
     async def wait_for_webrtc(self):
         return None
 
@@ -199,8 +202,7 @@ class _WaitingSessionManager:
 async def test_the_request_that_waits_for_webrtc_publishes_no_end(monkeypatch, posted):
     """Its session ends from the offer's call, which runs the bot."""
     monkeypatch.setitem(app.GLOBALS, "session_manager", _WaitingSessionManager())
-    monkeypatch.setitem(app.GLOBALS, "pipecat_session_body", None)
-    monkeypatch.setitem(app.GLOBALS, app._FLOW_CONFIG_KEY, None)
+    monkeypatch.setitem(app.GLOBALS, app._WEBRTC_STASH_KEY, None)
     args = pcc_pipecat_compat.build(app.PipecatSessionArguments, session_id="sess-1", body={})
 
     await _run_session(args, "webrtc")
@@ -224,10 +226,13 @@ async def test_a_cancellation_during_the_end_still_frees_the_session(monkeypatch
     posted = _publish_to(monkeypatch, _Session(hangs=True))
     manager = _RecordingSessionManager()
     monkeypatch.setitem(app.GLOBALS, "session_manager", manager)
-    monkeypatch.setitem(app.GLOBALS, "pipecat_session_body", {"stale": True})
-    monkeypatch.setitem(app.GLOBALS, app._FLOW_CONFIG_KEY, {"stale": True})
+    monkeypatch.setitem(
+        app.GLOBALS,
+        app._WEBRTC_STASH_KEY,
+        app._WebRTCStash("sess-1", {"stale": True}, "stale-flow", "stale-config", None),
+    )
 
-    session = asyncio.create_task(app.run_bot(_args()))
+    session = asyncio.create_task(app.run_bot(_args("sess-1")))
     try:
         while not _ends(posted):
             await asyncio.sleep(0)
@@ -239,5 +244,4 @@ async def test_a_cancellation_during_the_end_still_frees_the_session(monkeypatch
             task.cancel()
 
     assert manager.completed
-    assert app.GLOBALS["pipecat_session_body"] is None
-    assert app.GLOBALS[app._FLOW_CONFIG_KEY] is None
+    assert app.GLOBALS[app._WEBRTC_STASH_KEY] is None

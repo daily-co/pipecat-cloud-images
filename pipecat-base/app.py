@@ -34,7 +34,7 @@ import platform
 import stat
 from contextlib import asynccontextmanager
 from os import environ
-from typing import Annotated, Callable, Dict, List, NoReturn, Optional, Union
+from typing import Annotated, Callable, Dict, List, NamedTuple, NoReturn, Optional, Union
 from urllib.parse import unquote_plus, urlsplit
 
 import aiohttp
@@ -260,9 +260,18 @@ _warned_no_budget = False
 # thing for a caller to send, and inferring would take their own data apart.
 _START_ENVELOPE_VERSION = "1"
 
-# Where the flow waits when the bot is started by a later request than the one
-# that carried it — the SmallWebRTC path, as ``pipecat_session_body`` does.
-_FLOW_CONFIG_KEY = "pipecat_session_flow_config"
+# A session may instead carry a configuration for the agent, which Pipecat
+# Cloud delivers the same ways as a flow: on /bot in an envelope of its own,
+# {"body": ..., "agent_config": ...}, under this marker, and on the
+# websocket transport in a session file. The text is the bot's to read; this
+# app only hands it on. A session carries a flow or a configuration, not both.
+_AGENT_CONFIG_ENVELOPE_VERSION = "agent-config-1"
+
+# The session argument each envelope version carries.
+_START_ENVELOPE_SLOTS = {
+    _START_ENVELOPE_VERSION: "flow_config",
+    _AGENT_CONFIG_ENVELOPE_VERSION: "agent_config",
+}
 
 # On the websocket transport the platform reaches this app through a WebSocket
 # handshake, which has no body and holds about 8KB per header line — too small
@@ -272,11 +281,14 @@ _FLOW_CONFIG_KEY = "pipecat_session_flow_config"
 # in ``PCC_SESSION_FILES_DIR``; this app never lists that directory, so it
 # reads exactly the session's own file and nothing a previous session left.
 _FLOW_CONFIG_FILE_HEADER = "X-Pcc-Flow-Config-File"
+# A session's agent configuration arrives the same way, in a file of its own
+# that this header names.
+_AGENT_CONFIG_FILE_HEADER = "X-Pcc-Agent-Config-File"
 _SESSION_FILES_DIR_ENV = "PCC_SESSION_FILES_DIR"
 
 
-class _FlowConfigFileError(Exception):
-    """The handshake names a flow file this app cannot read."""
+class _SessionFileError(Exception):
+    """The handshake names a session file this app cannot read."""
 
 
 def _decode_utf8(data: bytes) -> Optional[str]:
@@ -286,32 +298,43 @@ def _decode_utf8(data: bytes) -> Optional[str]:
         return None
 
 
+def _read_session_file(name: str) -> str:
+    """Read the session file a handshake header names, as text.
+
+    Raises:
+        _SessionFileError: The name is not a bare filename, the directory is
+            not configured, or the file is missing, unreadable or empty. The
+            caller refuses the session then, rather than run the bot without
+            the text its caller believes was accepted. The message names the
+            file, never its contents.
+    """
+    directory = environ.get(_SESSION_FILES_DIR_ENV)
+    if not directory:
+        raise _SessionFileError(f"{_SESSION_FILES_DIR_ENV} is not set")
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+        raise _SessionFileError(f"{name!r} is not a bare filename")
+    path = os.path.join(directory, name)
+    text = _decode_utf8(_read_regular_file(path))
+    # Raised outside any except block: a UnicodeDecodeError carries the bytes
+    # it failed on, and `from None` would only hide it, not drop it.
+    if text is None:
+        raise _SessionFileError(f"{path} is not UTF-8 text")
+    # Blank as well as empty: a file of whitespace would reach the bot as
+    # text and load as no document at all.
+    if not text.strip():
+        raise _SessionFileError(f"{path} is empty")
+    return text
+
+
 def _read_flow_config_file(name: str) -> str:
     """Read the flow the handshake points at.
 
     Raises:
-        _FlowConfigFileError: The name is not a bare filename, the directory
-            is not configured, or the file is missing, unreadable or empty.
-            The caller refuses the session then: running it would use the
-            flow the image ships with while the caller believes theirs was
-            accepted. The message names the file, never its contents.
+        _SessionFileError: As ``_read_session_file`` says. Running the session
+            anyway would use the flow the image ships with while the caller
+            believes theirs was accepted.
     """
-    directory = environ.get(_SESSION_FILES_DIR_ENV)
-    if not directory:
-        raise _FlowConfigFileError(f"{_SESSION_FILES_DIR_ENV} is not set")
-    if not name or name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
-        raise _FlowConfigFileError(f"{name!r} is not a bare filename")
-    path = os.path.join(directory, name)
-    flow_config = _decode_utf8(_read_regular_file(path))
-    # Raised outside any except block: a UnicodeDecodeError carries the bytes
-    # it failed on, and `from None` would only hide it, not drop it.
-    if flow_config is None:
-        raise _FlowConfigFileError(f"{path} is not UTF-8 text")
-    # Blank as well as empty: a file of whitespace would reach the bot as a
-    # flow and load as no document at all.
-    if not flow_config.strip():
-        raise _FlowConfigFileError(f"{path} is empty")
-    return flow_config
+    return _read_session_file(name)
 
 
 def _read_regular_file(path: str) -> bytes:
@@ -325,7 +348,7 @@ def _read_regular_file(path: str) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
-        raise _FlowConfigFileError(f"cannot read {path}: {e.strerror}") from None
+        raise _SessionFileError(f"cannot read {path}: {e.strerror}") from None
     try:
         # The OSError carries a path and an errno, never file contents, so
         # `from None` leaving it on __context__ is harmless here.
@@ -338,9 +361,9 @@ def _read_regular_file(path: str) -> bytes:
                     break
                 chunks.append(chunk)
         except OSError as e:
-            raise _FlowConfigFileError(f"cannot read {path}: {e.strerror}") from None
+            raise _SessionFileError(f"cannot read {path}: {e.strerror}") from None
         if not is_regular:
-            raise _FlowConfigFileError(f"{path} is not a regular file")
+            raise _SessionFileError(f"{path} is not a regular file")
         return b"".join(chunks)
     finally:
         os.close(fd)
@@ -470,6 +493,125 @@ if feature_manager.is_enabled(FeatureKeys.SMALL_WEBRTC_SESSION):
     GLOBALS["session_manager"] = SmallWebRTCSessionManager(timeout_seconds=120)
 
 
+# A SmallWebRTC session is started by two requests. Its /bot request carries
+# the session's body, flow, agent configuration and budget, but only waits for
+# the connection; the bot runs from the later /api/offer request, which never
+# saw any of them. So the /bot request leaves them here for its own session's
+# offer, from when it starts waiting until the wait ends.
+_WEBRTC_STASH_KEY = "pipecat_webrtc_stash"
+
+
+class _WebRTCStash(NamedTuple):
+    """What a waiting SmallWebRTC /bot request leaves for its session's offer."""
+
+    session_id: Optional[str]
+    body: object
+    flow_config: Optional[str]
+    agent_config: Optional[str]
+    budget: Optional[float]
+
+    def belongs_to(self, session_id: Optional[str]) -> bool:
+        """Whether a request for ``session_id`` is this stash's session.
+
+        Ids are compared ignoring case, since the platform checks an id's form
+        without fixing its case. Two absent ids match: that is a run outside
+        Pipecat Cloud that names no session on either request, where the
+        platform names the session on both.
+        """
+        if self.session_id is None or session_id is None:
+            return self.session_id is None and session_id is None
+        return self.session_id.lower() == session_id.lower()
+
+
+async def _wait_for_webrtc(session_manager, args: SessionArguments) -> None:
+    """Leave the session's stash for its offer, and wait for its connection.
+
+    Raises:
+        HTTPException: Another session's /bot request is already waiting. Its
+            stash is left as it is: replacing it would hand this session's
+            body and configuration to that session's bot.
+        TimeoutError: The connection never arrived.
+    """
+    if session_manager.is_waiting():
+        logger.error(
+            f"Refusing WebRTC session {args.session_id}: "
+            "another session is already waiting for its connection"
+        )
+        raise HTTPException(
+            status_code=409, detail="another WebRTC session is waiting for its connection"
+        )
+    logger.info("Will wait for the webrtc_connection to be set!")
+    stash = _WebRTCStash(
+        session_id=args.session_id,
+        body=args.body,
+        flow_config=getattr(args, "flow_config", None),
+        agent_config=getattr(args, "agent_config", None),
+        # This request's handler set it, and nothing since has let another
+        # request run.
+        budget=GLOBALS.get(_BUDGET_KEY),
+    )
+    GLOBALS[_WEBRTC_STASH_KEY] = stash
+    try:
+        await session_manager.wait_for_webrtc()
+    except TimeoutError as e:
+        logger.error(f"Timeout waiting for WebRTC connection: {e}")
+        raise
+    finally:
+        # However the wait ends (the session over, the connection never
+        # arriving, this request cancelled), nothing will collect the stash
+        # after it, and leaving it would hand this session's body, flow and
+        # configuration to whichever session the pod takes next, including
+        # one that builds its own arguments and had no /bot request. Only this
+        # request's own, in case another has taken its place.
+        if GLOBALS.get(_WEBRTC_STASH_KEY) is stash:
+            GLOBALS[_WEBRTC_STASH_KEY] = None
+
+
+def _collect_webrtc_stash(session_manager, args: SessionArguments) -> None:
+    """Hand an offer what its session's /bot request stashed.
+
+    Only an offer for the stash's own session collects it, and stops the wait's
+    timeout. Any other gets none of it: an offer for a session that has ended,
+    reaching a pod that has moved on to another, would otherwise run that
+    session's configuration for this caller. The attributes are set either way.
+    """
+    stash = GLOBALS.get(_WEBRTC_STASH_KEY)
+    if stash is not None and not stash.belongs_to(args.session_id):
+        logger.warning(
+            f"WebRTC connection for session {args.session_id} arrived while another "
+            "session waits for its own; it gets nothing that session stashed"
+        )
+        stash = None
+    else:
+        logger.info("Received the webrtc_connection from Pipecat Cloud, cancelling the timeout")
+        session_manager.cancel_timeout()
+    if stash is not None:
+        if not args.body:
+            args.body = stash.body
+        # The bot reads its budget from GLOBALS, where any /bot request since
+        # this session's, a refused one included, may have replaced it.
+        GLOBALS[_BUDGET_KEY] = stash.budget
+    if getattr(args, "flow_config", None) is None:
+        _attach_flow_config(args, stash.flow_config if stash else None)
+    if getattr(args, "agent_config", None) is None:
+        _attach_agent_config(args, stash.agent_config if stash else None)
+
+
+def _end_webrtc_wait(session_manager, session_id: Optional[str]) -> None:
+    """Release the /bot request waiting for ``session_id``'s connection, and
+    drop what it stashed.
+
+    Every call to ``complete_session()`` goes through here. When another
+    session's /bot request is the one waiting, it is left alone: ending this
+    session must not end that one.
+    """
+    stash = GLOBALS.get(_WEBRTC_STASH_KEY)
+    if stash is not None and not stash.belongs_to(session_id):
+        return
+    session_manager.complete_session()
+    GLOBALS[_WEBRTC_STASH_KEY] = None
+
+
 async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
     metadata = {"session_id": args.session_id, **_RUNTIME_INFO}
     with (
@@ -483,35 +625,10 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
         session_manager = GLOBALS.get("session_manager")
         if session_manager:
             if isinstance(args, PipecatSessionArguments) and transport_type == "webrtc":
-                logger.info("Will wait for the webrtc_connection to be set!")
-                try:
-                    GLOBALS["pipecat_session_body"] = args.body
-                    # The flow waits here with the body. This request only waits
-                    # for the connection; the bot runs from the later
-                    # /api/offer request, which never saw either of them.
-                    GLOBALS[_FLOW_CONFIG_KEY] = getattr(args, "flow_config", None)
-                    await session_manager.wait_for_webrtc()
-                except TimeoutError as e:
-                    logger.error(f"Timeout waiting for WebRTC connection: {e}")
-                    # Nothing will collect what was stashed above. The offer
-                    # never arrived, so the /api/offer call that normally clears
-                    # these never runs, and leaving them set hands this
-                    # session's body and flow to whichever session the pod takes
-                    # next — including one that builds its own arguments and
-                    # never had a /bot request of its own.
-                    GLOBALS["pipecat_session_body"] = None
-                    GLOBALS[_FLOW_CONFIG_KEY] = None
-                    raise
+                await _wait_for_webrtc(session_manager, args)
                 return
             if isinstance(args, SmallWebRTCSessionArguments):
-                logger.info(
-                    "Received the webrtc_connection from Pipecat Cloud, cancelling the timeout"
-                )
-                session_manager.cancel_timeout()
-                if not args.body:
-                    args.body = GLOBALS.get("pipecat_session_body")
-                if getattr(args, "flow_config", None) is None:
-                    _attach_flow_config(args, GLOBALS.get(_FLOW_CONFIG_KEY))
+                _collect_webrtc_stash(session_manager, args)
 
         # Here rather than on arrival, so a session is reported once: the
         # SmallWebRTC request that only waits for the connection has returned
@@ -528,16 +645,14 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
         finally:
             logger.info(f"Stopping bot session with metadata: {json.dumps(metadata)}")
             # Nested so a cancellation landing while the record is sent still
-            # frees the session: skipping it would hand this session's body and
-            # flow to the pod's next one.
+            # frees the session: skipping it would hand this session's body,
+            # flow and configuration to the pod's next one.
             try:
                 await _publish_session_end()
             finally:
                 session_manager = GLOBALS.get("session_manager")
                 if session_manager:
-                    session_manager.complete_session()
-                    GLOBALS["pipecat_session_body"] = None
-                    GLOBALS[_FLOW_CONFIG_KEY] = None
+                    _end_webrtc_wait(session_manager, args.session_id)
                 await _release_session_memory()
 
 
@@ -604,44 +719,60 @@ async def livez():
 
 
 def _split_start_envelope(body: dict, marker: Optional[str]):
-    """Separate the session body from the flow the session named.
+    """Separate the session body from the flow or agent configuration the
+    session carries.
 
-    Returns the body to hand the bot and the flow config, or None when the
-    session named none.
+    Returns the body to hand the bot, the flow config and the agent
+    configuration. Each of the last two is None when the session carries none,
+    and at most one of them is set.
 
     Args:
         body: The parsed request body.
-        marker: The envelope header, absent on a request that names no flow.
+        marker: The envelope header, absent on a request that carries neither.
 
     Raises:
-        HTTPException: The request is marked as an envelope but is not one.
-            Refusing beats running the bot on a body its caller never sent, or
-            on the flow the image ships with while the caller believes theirs
-            was accepted.
+        HTTPException: The request is marked as an envelope but is not one, or
+            is one that carries both. Refusing beats running the bot on a body
+            its caller never sent, on the flow the image ships with while the
+            caller believes theirs was accepted, or without the configuration
+            its caller sent.
     """
     if marker is None:
-        return body, None
-    if marker != _START_ENVELOPE_VERSION:
+        return body, None, None
+    field = _START_ENVELOPE_SLOTS.get(marker)
+    if field is None:
         raise HTTPException(
             status_code=400,
             detail=f"unsupported start envelope version {marker!r}",
         )
-    if not isinstance(body, dict) or "body" not in body or "flow_config" not in body:
+    if not isinstance(body, dict) or "body" not in body or field not in body:
         raise HTTPException(
             status_code=400,
-            detail="start envelope needs both 'body' and 'flow_config'",
+            detail=f"start envelope needs both 'body' and '{field}'",
         )
-    flow_config = body["flow_config"]
-    if not isinstance(flow_config, str) or not flow_config.strip():
+    named = [slot for slot in _START_ENVELOPE_SLOTS.values() if slot in body]
+    if len(named) > 1:
+        # Only a builder's error names more than one, and taking any of them
+        # would run the session on text its caller did not mean it to.
+        raise HTTPException(
+            status_code=400,
+            detail=f"start envelope names {' and '.join(repr(slot) for slot in named)}; "
+            "a session carries one",
+        )
+    text = body[field]
+    if not isinstance(text, str) or not text.strip():
         # A null or non-text flow would be dropped on the way to the session
         # arguments and the bot would run the flow its image ships with, which
         # is the outcome this refusal exists to prevent. A blank one would
-        # load as no document at all.
+        # load as no document at all. An agent configuration the same: the bot
+        # would run without one.
         raise HTTPException(
             status_code=400,
-            detail="start envelope 'flow_config' must be non-empty text",
+            detail=f"start envelope '{field}' must be non-empty text",
         )
-    return body["body"], flow_config
+    if field == "flow_config":
+        return body["body"], text, None
+    return body["body"], None, text
 
 
 def _attach_flow_config(args: SessionArguments, flow_config: Optional[str]) -> None:
@@ -665,6 +796,19 @@ def _attach_flow_config(args: SessionArguments, flow_config: Optional[str]) -> N
     keyword would fail outright on that older release.
     """
     args.flow_config = flow_config
+
+
+def _attach_agent_config(args: SessionArguments, agent_config: Optional[str]) -> None:
+    """Put the session's agent configuration on its arguments, where the bot
+    reads it.
+
+    Always set, and ``None`` when the session carries none, so that reading
+    ``runner_args.agent_config`` never raises ``AttributeError``. No
+    pipecat-ai ``RunnerArguments`` declares the field, so it is attached the
+    way ``_attach_flow_config`` attaches a flow on a release that predates
+    that one: after construction, since a constructor keyword would fail.
+    """
+    args.agent_config = agent_config
 
 
 # The transport-type value of a Media over QUIC session.
@@ -780,13 +924,15 @@ async def handle_bot_request(
     x_moq_relay_url: Annotated[str | None, Header()] = None,
     x_moq_namespace: Annotated[str | None, Header()] = None,
 ):
-    # Stashed rather than passed down because SmallWebRTC runs the bot from a
-    # different request: this one only waits for the WebRTC connection, and the
-    # actual bot() call happens in the /api/offer background task, which never
-    # sees these headers. Same reason pipecat_session_body is stashed below.
+    # Left in GLOBALS rather than passed down because SmallWebRTC runs the bot
+    # from a different request: this one only waits for the WebRTC connection,
+    # and the actual bot() call happens in the /api/offer background task,
+    # which never sees these headers. Any /bot request arriving in between, even
+    # one that is then refused, sets this again, so the wait also keeps its
+    # session's budget in _WebRTCStash, and its offer puts it back.
     GLOBALS[_BUDGET_KEY] = _parse_budget(x_pcc_max_session_seconds)
 
-    body, flow_config = _split_start_envelope(body, x_pcc_start_envelope)
+    body, flow_config, agent_config = _split_start_envelope(body, x_pcc_start_envelope)
 
     if x_daily_transport_type == _MOQ_TRANSPORT:
         args = _moq_session_arguments(x_daily_session_id, x_moq_relay_url, x_moq_namespace, body)
@@ -805,10 +951,29 @@ async def handle_bot_request(
             body=body,
         )
     _attach_flow_config(args, flow_config)
+    _attach_agent_config(args, agent_config)
 
     await run_bot(args, x_daily_transport_type)
 
     return {}
+
+
+async def _refuse_websocket_session(ws: WebSocket, session_id: Optional[str], reason: str) -> None:
+    """Refuse a websocket session's handshake before accepting it.
+
+    The server logs nothing for a rejected handshake, so the refusal is
+    logged here, attributed to its session.
+    """
+    # contextualize only: session_scope sets a process-wide slot and clears it
+    # on exit, which would cut short the attribution of a session already
+    # running on this pod.
+    with logger.contextualize(session_id=session_id):
+        # Attributed to the handler that refuses, as it was before this helper.
+        logger.opt(depth=1).error(f"Refusing websocket session {session_id}: {reason}")
+    # uvicorn answers a close before accept with HTTP 403 and drops the code,
+    # so a 403 is what this refusal looks like on the wire. The code is here
+    # for a server that does pass one on.
+    await ws.close(code=1011)
 
 
 @app.websocket("/ws")
@@ -816,28 +981,42 @@ async def handle_websocket(
     ws: WebSocket,
     x_daily_session_id: Annotated[str | None, Header()] = None,
     x_pcc_flow_config_file: Annotated[str | None, Header()] = None,
+    x_pcc_agent_config_file: Annotated[str | None, Header()] = None,
     body: str = Query(None),
 ):
-    # Read before accepting, so a flow that cannot be read refuses the
-    # handshake and bot() never runs. The server logs nothing for a rejected
-    # handshake, so the refusal is logged here, attributed to its session.
+    # Read before accepting, so a flow or agent configuration that cannot be
+    # read refuses the handshake and bot() never runs.
     flow_config = None
+    agent_config = None
+    if x_pcc_flow_config_file is not None and x_pcc_agent_config_file is not None:
+        # Only a builder's error names both, and taking either would run the
+        # session on text its caller did not mean it to.
+        await _refuse_websocket_session(
+            ws,
+            x_daily_session_id,
+            f"it names both {_FLOW_CONFIG_FILE_HEADER} and "
+            f"{_AGENT_CONFIG_FILE_HEADER}; a session carries one",
+        )
+        return
     if x_pcc_flow_config_file is not None:
         try:
             flow_config = _read_flow_config_file(x_pcc_flow_config_file)
-        except _FlowConfigFileError as e:
-            # contextualize only: session_scope sets a process-wide slot and
-            # clears it on exit, which would cut short the attribution of a
-            # session already running on this pod.
-            with logger.contextualize(session_id=x_daily_session_id):
-                logger.error(
-                    f"Refusing websocket session {x_daily_session_id}: "
-                    f"{_FLOW_CONFIG_FILE_HEADER} names a file this app cannot use: {e}"
-                )
-            # uvicorn answers a close before accept with HTTP 403 and drops the
-            # code, so a 403 is what this refusal looks like on the wire. The
-            # code is here for a server that does pass one on.
-            await ws.close(code=1011)
+        except _SessionFileError as e:
+            await _refuse_websocket_session(
+                ws,
+                x_daily_session_id,
+                f"{_FLOW_CONFIG_FILE_HEADER} names a file this app cannot use: {e}",
+            )
+            return
+    if x_pcc_agent_config_file is not None:
+        try:
+            agent_config = _read_session_file(x_pcc_agent_config_file)
+        except _SessionFileError as e:
+            await _refuse_websocket_session(
+                ws,
+                x_daily_session_id,
+                f"{_AGENT_CONFIG_FILE_HEADER} names a file this app cannot use: {e}",
+            )
             return
 
     await ws.accept()
@@ -859,6 +1038,7 @@ async def handle_websocket(
         body=decoded_body,
     )
     _attach_flow_config(args, flow_config)
+    _attach_agent_config(args, agent_config)
 
     await run_bot(args)
 
@@ -1111,14 +1291,14 @@ def setup_whatsapp_routes(get_ice_config_func):
             session_manager = GLOBALS.get("session_manager")
             if session_manager:
                 logger.info("Completing session due to invalid webhook request")
-                session_manager.complete_session()
+                _end_webrtc_wait(session_manager, x_daily_session_id)
             raise HTTPException(status_code=400, detail=f"Invalid request: {str(ve)}")
         except Exception as e:
             logger.error(f"Internal error processing webhook: {e}")
             session_manager = GLOBALS.get("session_manager")
             if session_manager:
                 logger.info("Completing session due to internal error processing webhook")
-                session_manager.complete_session()
+                _end_webrtc_wait(session_manager, x_daily_session_id)
             raise HTTPException(status_code=500, detail="Internal server error processing webhook")
 
 

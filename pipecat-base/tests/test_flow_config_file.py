@@ -15,6 +15,7 @@ The properties pinned here:
 * **The flow is never logged.**
 """
 
+import errno
 import os
 import sys
 import types
@@ -157,7 +158,7 @@ class TestAFlowThatCannotBeReadRefusesTheSession:
 class TestReadFlowConfigFile:
     def test_the_error_names_the_file_not_the_flow(self, volume):
         (volume / NAME).write_bytes(b"\xff secret-prompt")
-        with pytest.raises(app._FlowConfigFileError) as exc:
+        with pytest.raises(app._SessionFileError) as exc:
             app._read_flow_config_file(NAME)
         assert NAME in str(exc.value)
         assert "secret-prompt" not in str(exc.value)
@@ -171,6 +172,24 @@ class TestReadFlowConfigFile:
         assert len(flow.encode()) > 256 * 1024
         (volume / NAME).write_text(flow, encoding="utf-8")
         assert app._read_flow_config_file(NAME) == flow
+
+    def test_the_refusal_line_is_pinned(self, volume, captured):
+        # Its text and the function it names, as they read before the slot
+        # family shared the refusal.
+        records = []
+        sink = app.logger.add(lambda m: records.append(m.record), level="ERROR")
+        try:
+            with pytest.raises(WebSocketDisconnect):
+                _connect({"X-Pcc-Flow-Config-File": NAME, "X-Daily-Session-Id": "s1"})
+        finally:
+            app.logger.remove(sink)
+        path = os.path.join(str(volume), NAME)
+        refusals = [r for r in records if r["message"].startswith("Refusing websocket session")]
+        assert [r["message"] for r in refusals] == [
+            "Refusing websocket session s1: X-Pcc-Flow-Config-File names a file this app "
+            f"cannot use: cannot read {path}: {os.strerror(errno.ENOENT)}"
+        ]
+        assert refusals[0]["function"] == "handle_websocket"
 
     def test_the_refusal_is_attributed_to_its_session(self, volume, captured):
         records = []
