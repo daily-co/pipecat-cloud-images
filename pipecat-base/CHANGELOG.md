@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-09
+
 ### Added
 
 - A session can now carry a configuration for the agent, which Pipecat Cloud
