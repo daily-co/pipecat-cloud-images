@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-14
+
+### Changed
+
+- Rebuilt on the upstream images' latest builds: uv 0.13.13 to 0.13.15, Debian
+  glibc 2.41-12+deb13u5 to 2.41-12+deb13u6 (the 3.14 image), Debian libzstd
+  1.5.7+dfsg-1 to 1.5.7+dfsg-1+deb13u1 (the 3.14 image), Debian openssl
+  3.5.9-1~deb13u1 to 3.5.10-1~deb13u1 (the 3.14 image), Python 3.14.10 to
+  3.14.11.
+
+- Update pip and certifi, which the image keeps at their latest: pip 26.3 to
+  26.3.1.
+
 ## [0.4.7] - 2026-12-09
 
 ### Added
