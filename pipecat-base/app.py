@@ -32,7 +32,7 @@ import logging
 import os
 import platform
 import stat
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from os import environ
 from typing import Annotated, Callable, Dict, List, NamedTuple, NoReturn, Optional, Union
 from urllib.parse import unquote_plus, urlsplit
@@ -52,7 +52,7 @@ import pcc_events
 import pcc_memory
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse
-from fastapi.websockets import WebSocketState
+from fastapi.websockets import WebSocketDisconnect, WebSocketState
 from feature_manager import FeatureKeys, FeatureManager
 from loguru import logger
 from pipecatcloud.agent import (
@@ -612,7 +612,12 @@ def _end_webrtc_wait(session_manager, session_id: Optional[str]) -> None:
     GLOBALS[_WEBRTC_STASH_KEY] = None
 
 
-async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
+async def run_bot(args: SessionArguments, transport_type: Optional[str] = None) -> bool:
+    """Run a session's bot.
+
+    Returns whether bot() raised. The exception is logged here rather than
+    raised, so this is how /ws learns to close its websocket with an error.
+    """
     metadata = {"session_id": args.session_id, **_RUNTIME_INFO}
     with (
         logger.contextualize(session_id=args.session_id),
@@ -626,7 +631,7 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
         if session_manager:
             if isinstance(args, PipecatSessionArguments) and transport_type == "webrtc":
                 await _wait_for_webrtc(session_manager, args)
-                return
+                return False
             if isinstance(args, SmallWebRTCSessionArguments):
                 _collect_webrtc_stash(session_manager, args)
 
@@ -635,9 +640,11 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
         # above, and the bot runs from the offer's own call.
         _publish_session_info()
 
+        bot_raised = False
         try:
             await _run_bot_with_budget(args)
         except Exception as e:
+            bot_raised = True
             # A MoQ session's bot dials a relay URL that carries its token, and
             # an error from the bot or its transport may quote it.
             relay_url = getattr(args, "relay_url", None)
@@ -654,6 +661,7 @@ async def run_bot(args: SessionArguments, transport_type: Optional[str] = None):
                 if session_manager:
                     _end_webrtc_wait(session_manager, args.session_id)
                 await _release_session_memory()
+        return bot_raised
 
 
 # When bot() returns, tasks cancelled by the session's teardown still reference
@@ -976,6 +984,37 @@ async def _refuse_websocket_session(ws: WebSocket, session_id: Optional[str], re
     await ws.close(code=1011)
 
 
+# How /ws closes a session that failed: bot() raised, or this app did while
+# running it. The reason is fixed, since an exception's text can carry the
+# session's data.
+_WS_ERROR_CLOSE_CODE = 1011
+_WS_ERROR_CLOSE_REASON = "Bot error"
+
+
+async def _close_finished_websocket(ws: WebSocket, code: int, reason: str = "") -> None:
+    """Close a session's websocket once its bot is done, unless either side
+    already has.
+
+    Left open, the server drops the connection without a close frame when the
+    handler returns, which the peer sees as an abnormal closure (1006) even
+    when the bot returned normally. A bot that closed the websocket itself
+    keeps the code it closed with.
+    """
+    if (
+        ws.application_state != WebSocketState.CONNECTED
+        or ws.client_state != WebSocketState.CONNECTED
+    ):
+        return
+    # The peer can be gone without the bot having read its close, and the
+    # server then fails the close: Starlette reports that as
+    # WebSocketDisconnect (OSError, should the server's error arrive
+    # unwrapped), and uvicorn's sans-I/O websocket protocol raises
+    # RuntimeError for a connection it has already closed. The session is
+    # over either way.
+    with suppress(WebSocketDisconnect, OSError, RuntimeError):
+        await ws.close(code=code, reason=reason)
+
+
 @app.websocket("/ws")
 async def handle_websocket(
     ws: WebSocket,
@@ -1021,29 +1060,37 @@ async def handle_websocket(
 
     await ws.accept()
 
-    decoded_body = None
-    if body:
-        try:
-            # Decode base64 and parse as JSON to a dict
-            decoded_bytes = base64.b64decode(body)
-            decoded_string = decoded_bytes.decode("utf-8")
-            decoded_body = json.loads(decoded_string)
-        except (base64.binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as e:
-            logger.error(f"Failed to decode body parameter: {e}")
+    try:
+        decoded_body = None
+        if body:
+            try:
+                # Decode base64 and parse as JSON to a dict
+                decoded_bytes = base64.b64decode(body)
+                decoded_string = decoded_bytes.decode("utf-8")
+                decoded_body = json.loads(decoded_string)
+            except (base64.binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as e:
+                logger.error(f"Failed to decode body parameter: {e}")
 
-    args = pcc_pipecat_compat.build(
-        WebSocketSessionArguments,
-        session_id=x_daily_session_id,
-        websocket=ws,
-        body=decoded_body,
-    )
-    _attach_flow_config(args, flow_config)
-    _attach_agent_config(args, agent_config)
+        args = pcc_pipecat_compat.build(
+            WebSocketSessionArguments,
+            session_id=x_daily_session_id,
+            websocket=ws,
+            body=decoded_body,
+        )
+        _attach_flow_config(args, flow_config)
+        _attach_agent_config(args, agent_config)
 
-    await run_bot(args)
+        bot_raised = await run_bot(args)
+    except Exception:
+        # Still raised, for the server to log; the peer gets an error close
+        # instead of a connection dropped without one.
+        await _close_finished_websocket(ws, _WS_ERROR_CLOSE_CODE, _WS_ERROR_CLOSE_REASON)
+        raise
 
-    if ws.state == WebSocketState.CONNECTED:
-        await ws.close()
+    if bot_raised:
+        await _close_finished_websocket(ws, _WS_ERROR_CLOSE_CODE, _WS_ERROR_CLOSE_REASON)
+    else:
+        await _close_finished_websocket(ws, 1000)
 
 
 # ------------------------------------------------------------
