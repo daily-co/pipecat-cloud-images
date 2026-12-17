@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A websocket session whose bot leaves the websocket open now ends with a
+  close frame: 1000 when `bot()` returns, and 1011 with the reason
+  `Bot error` when it raises or the session otherwise fails. Previously the
+  image never closed it, so the connection was dropped without a close frame,
+  which the caller sees as an abnormal closure (1006). The exception's text is
+  not sent, and it is logged as before. A bot that closes the websocket
+  itself keeps its own close code, as do bots on Pipecat's websocket
+  transport, which closes with 1000 when its pipeline ends. A caller that has
+  already hung up is left alone.
+
 ## [0.4.8] - 2026-12-14
 
 ### Changed
