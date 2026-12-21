@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-21
+
+### Changed
+
+- Rebuilt on the upstream images' latest builds: uv 0.13.15 to 0.14.0.
+
 ### Fixed
 
 - A websocket session whose bot leaves the websocket open now ends with a
