@@ -60,8 +60,11 @@ jobs:
         python-version: ${{ fromJSON(needs.python-versions.outputs.python-versions) }}
         pipecat: [floor, latest]
         include:
+          # The floor legs cap numpy: 0.0.78 does not bound numba from below,
+          # so while no numba supports numpy 2.6, uv falls back to numba
+          # 0.53.1, which does not build here. Drop the cap once one does.
           - pipecat: floor
-            pipecat-spec: pipecat-ai==0.0.78
+            pipecat-spec: pipecat-ai==0.0.78,numpy<2.6
           - pipecat: latest
             pipecat-spec: pipecat-ai
           # The first release whose runner arguments take `body`, where the
@@ -79,7 +82,7 @@ jobs:
           # __post_init__ itself.
           - python-version: ${{ needs.python-versions.outputs.default-python }}
             pipecat: floor + pipecatcloud 0.4.4
-            pipecat-spec: pipecat-ai==0.0.78,pipecatcloud==0.4.4
+            pipecat-spec: pipecat-ai==0.0.78,pipecatcloud==0.4.4,numpy<2.6
           # The only leg whose agent can take a MoQ session: pipecat-ai with
           # its moq extra, over the pipecatcloud the image locks. Every other
           # leg expects the image to report that it cannot.
